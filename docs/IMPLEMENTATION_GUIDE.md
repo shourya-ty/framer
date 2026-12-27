@@ -59,7 +59,7 @@ Stage 1 built and passed two sampler tests before Vision was added. Later tests 
 
 ### From pixels to observations
 
-[VisionAnalyzer](../Framer/Vision/VisionAnalyzer.swift) uses one `VNImageRequestHandler` per sample. For example, a 1920 × 1440 rear buffer becomes a 1440 × 1920 upright coordinate space through `.right`. This is orientation metadata for Vision. Framer does not rotate or copy the live pixels. Static input is already upright after ImageIO applies EXIF, so it uses `.up`.
+[VisionAnalyzer](../Framer/Vision/VisionAnalyzer.swift) uses one `VNImageRequestHandler` per sample. For example, a 1920 × 1440 rear buffer becomes a 1440 × 1920 upright coordinate space through `.right`. This is orientation metadata for Vision. The tracking requests read the original buffer. Stage 3 separately renders a small upright copy when assessment is due. Static input is already upright after ImageIO applies EXIF, so it uses `.up`.
 
 The analyzer performs three independent requests on the handler. Separate calls allow a partial result if a request is unsupported. All three failing clears guidance. The handler and request objects stay on the frame queue.
 
@@ -67,7 +67,7 @@ The analyzer performs three independent requests on the handler. Separate calls 
 2. `VNDetectFaceRectanglesRequest` supplies face boxes without recognizing identities. Faces and salient regions retain their source and confidence.
 3. `VNDetectHorizonRequest` receives the visible image rectangle as its region of interest. It can return an angle or no estimate. A horizon may be absent even in a level image.
 
-[SceneObservation](../Framer/Models/SceneObservation.swift) contains upright dimensions, value-type subject records, an optional horizon, elapsed request time, and failed request names. No heat map or image escapes the live callback.
+[SceneObservation](../Framer/Models/SceneObservation.swift) contains upright dimensions, value-type subject records, an optional horizon, elapsed request time, and failed request names. The observation carries no heat map or image. The optional Stage 3 snapshot travels alongside it.
 
 The simulator explicitly chooses CPU devices where supported because its default inference path failed in testing. Physical devices use Vision defaults. The Debug test picker reads a scoped file and uses a thumbnail capped at 1600 pixels to limit memory. It shares the serial frame queue, so a test image cannot run alongside a live inference. The [Mac command](../Tools/Analyze.swift) compiles the same Vision and composition files for an independent local comparison.
 
@@ -162,7 +162,7 @@ Nearby similar objects can cross, a subject can move beyond the association gate
 
 ### Scene and geometry changes
 
-The sampled frame delegate reads an 8 × 8 pattern of luminance values from supported bi-planar YUV buffers. The scene check compares the mean absolute difference after subtracting a global brightness shift. A structural change above 46 luma units or a brightness shift above 85 clears history. This coarse heuristic can miss similar-looking cuts or reset during rapid pans. Matching and expiry still work on other pixel formats. The app retains only these small numeric summaries and observations.
+The sampled frame delegate reads an 8 × 8 pattern of luminance values from supported bi-planar YUV buffers. The scene check compares the mean absolute difference after subtracting a global brightness shift. A structural change above 46 luma units or a brightness shift above 85 clears history. This coarse heuristic can miss similar-looking cuts or reset during rapid pans. Matching and expiry still work on other pixel formats. The cut detector retains only these small numeric summaries.
 
 The frame settings lock holds a generation number, viewport and enabled flag. A zoom gesture closes the gate and clears association. Presets wait for the device ramp. A 140 ms settling delay avoids using frames from the transition. Observing `activePrimaryConstituent` also catches automatic lens changes during focus or low light. Its callback immediately invalidates the generation, then the main actor resets state and refreshes controls. An old Vision result fails the generation check even if it finishes after the new view appears. Photo mode leaves the preview and shutter live but skips the sampled analysis work.
 
@@ -183,3 +183,71 @@ Exposure compensation changes the autoexposure target within the active device�
 The 18 original tests and 15 new tests passed on the iPhone 18 Pro simulator. Deterministic sequences exercise rank churn, switching, jitter, motion, lock and release, occlusion, scene differences and stale results. Zoom tests use synthetic hardware descriptions. Both the Debug simulator and unsigned iPhone Release builds succeeded. Layout checks included the sample image and a temporary synthetic viewfinder fixture.
 
 In one Debug simulator run, the median of ten samples was about 2.0 ms for **1,000** association updates with four candidates per update. This isolates tracking and excludes Vision, rendering and camera I/O. One separate run of `Tools/analyze` measured 201.8 ms for Vision on the synthetic sailboat on the host Mac. Neither measurement predicts live iPhone performance. Use the [physical-device checklist](../README.md#manual-iphone-checklist) to evaluate lens handoffs, stabilization, tap and hold behavior, capture quality and sustained performance.
+
+## Stage 3 — Aesthetic assessment and discovery
+
+### What Vision can tell us
+
+[AestheticModel](../Framer/Vision/AestheticModel.swift) uses [VNCalculateImageAestheticsScoresRequest](https://developer.apple.com/documentation/vision/vncalculateimageaestheticsscoresrequest), the counterpart of [CalculateImageAestheticsScoresRequest](https://developer.apple.com/documentation/vision/calculateimageaestheticsscoresrequest) for the existing Vision handler. The Apple documentation and the installed SDK's `VNCalculateImageAestheticsScoresRequest.h` and `VNObservation.h` place the request and observation on iOS 18 and macOS 15 or later. The app still deploys to iOS 17.
+
+The request documentation gives no per-iPhone support list. The app checks [supportedComputeStageDevices](https://developer.apple.com/documentation/vision/vnrequest/supportedcomputestagedevices) for usable devices at each stage. It lets Vision choose on a phone and prefers an available CPU in the simulator. Earlier systems, missing devices, errors and absent or nonfinite results yield a missing signal. No crop receives a substitute full-frame score. A missing full-frame score skips further model calls on that pass.
+
+Apple's [Vision presentation](https://developer.apple.com/videos/play/wwdc2024/10163/?time=834) describes how the model considers aesthetics, utility and technical issues. The signed overall result ranges from −1 to 1. Its components cannot be disentangled from that value. Framer retains the utility flag separately and never uses it to reject or downgrade an image. A positive result can support visual evidence. A negative one alone cannot reject a photograph. The normal interface shows words, with numbers reserved for diagnostics and local evaluation.
+
+[Image classification](https://developer.apple.com/documentation/vision/vnclassifyimagerequest) can suggest categories, but a category cannot establish whether a particular crop improves a photograph. Framer skips this additional request. It makes no claims about leading lines, reflections, natural frames, named scenes or depth.
+
+### Reading a frame
+
+[SceneMetrics](../Framer/Composition/SceneMetrics.swift) downsamples the visible image to 64 × 64 grayscale samples. Bilinear sampling around pixel centers creates a 32 × 32 patch for each tested frame. All patch, subject and overlay coordinates use the top-left of the upright visible image.
+
+| Evidence | Calculation and interpretation |
+| --- | --- |
+| Technical observations | Mean brightness, fractions below 0.025 and above 0.975, standard deviation, mean neighboring differences and mean absolute Laplacian. Low fine detail can come from blur, smooth surfaces or intentional defocus. These values cannot diagnose missed focus or recover clipped sensor data. |
+| Balance and space | The gradient-weighted centroid measures where the detail sits. Distance from center estimates balance. The fraction of low-gradient samples estimates quiet space. Neither requires a face. |
+| Symmetry and rhythm | Compare opposed pixels across both axes, normalize by contrast and require edges in the relevant direction. Compare row and column gradient profiles at lags 3–8, requiring several peaks before calling a pattern. Repeated textures and aliases can fool both tests. |
+| Subject and distractions | Keep visible placements, their weighted center, independent rivals, outer-band edge energy and average edges outside the primary box. A box is an approximate region. Background estimates can include parts of the subject. |
+
+[PhotoAssessment](../Framer/Composition/PhotoAssessment.swift) keeps technical measurements, appeal support and framing risk separately accessible. Strong evidence can come from balanced symmetry, repeated structure, quiet space or a combination of placement and a positive learned signal. A near-edge face carries more weight than a salient patch on a close-up. Crowding requires at least two separated competing regions plus busy borders and background, without strong symmetry or repetition. A single risk can leave the image promising. Both risks together trigger **Needs improvement**. A flat view with no subject stays unrated.
+
+Live verdicts need two consecutive observations, or three to move away from **Strong shot**. A changed explanation for an unchanged verdict needs repetition. Uncertainty clears the verdict. Lost or switched subjects invalidate dependent guidance. [CoachVerdict](../Framer/Views/DiscoveryView.swift) gives strong compositions priority over the older placement rules, then favors a measured risk or one actionable tip. A still bypasses time-based confirmation.
+
+### Finding alternatives
+
+[CandidateSearch](../Framer/Composition/Discovery.swift) measures the full view first. Explore then performs two passes.
+
+1. **Geometry and image evidence.** Generate at most 36 windows around the center, edge centroid, up to three subject centers and thirds placements, high-contrast tiles and displaced symmetry axes. Try native, square, 4:3 and 3:2 proportions. Require in-bounds geometry, 24% of visible area and 220 observed pixels on the shorter side before live downsampling. Excluding a region entirely is allowed. If more than 1.5% of a region remains, require at least 99.5% of a face or 96% of a salient box. These checks estimate available detail from video or the decoded test file. They cannot predict saved still resolution.
+2. **Compare the actual content.** Re-express retained subjects in each window and score its strongest supported technique. Center and thirds use placement, Space uses quiet surroundings, Wide needs horizontal structure, and Detail needs local contrast. Symmetry and Rhythm can succeed without any detected object. Balance, contrast and detail contribute to merit. Busy borders, framing risk and discarded area cost merit. Reject weak fits and overlaps above 0.58 intersection over union, or 0.36 for the same technique. Score up to four surviving `CGImage` crops independently when Vision works. Add 0.36 times the difference from the original, capped at ±0.18. A normal change needs a gain of 0.065. A substantially different interpretation can qualify near parity. Detail needs richer content or strong model support. Centering or thirds alone must clear stricter checks when the original is strong.
+
+A strong original competes as **As framed** with a retention preference of 0.10. This ranking constant gives the original a preference in close decisions. The final overlap check includes the original. Zero to three cards survive. [OpportunityFilter](../Framer/Composition/DiscoveryState.swift) associates by technique and overlap, requires two appearances and keeps each thumbnail paired with its geometry during small fluctuations. It refreshes that pair at least every third matching pass. A challenger must lead by over 0.06 twice to take first place. Missing choices drop out.
+
+### Guiding the camera
+
+Selection pins the actual thumbnail, starting hardware zoom and a 12 × 12 luminance reference. Discovery pauses. The guide searches for the same patch under translation and the approximate scale implied by current zoom. It requires texture, similar brightness and normalized correlation above 0.80. A similarly convincing match elsewhere, an excessive zoom or a missing match yields **Find the selected view again**. Two matching aligned observations are required to show readiness.
+
+An offset over 5% prompts a pan or tilt along the larger error first. A centered target can offer a zoom button within the device's bounds. Its factor is starting hardware zoom divided by the larger normalized target dimension, so the entire guide fits. Only tapping the button or using normal zoom controls changes the camera. Changes clear the old match and preserve the pinned reference for verification. A different aspect ratio can leave extra space in the full saved photo. Rolling, parallax, moving subjects, lens changes and repeated patterns can break or confuse this approximate check. The guide makes no distance estimate and has no access to the saved file.
+
+### Scheduling, ownership and cost
+
+- Photo skips live analysis. Coach and Explore retain the existing serial tracking requests at up to 4 Hz. When due, [FrameProcessor](../Framer/Camera/FrameSampler.swift) orients the buffer, uses the converter's lower-left visible rectangle in Core Image and eagerly renders an owned RGBA image up to 640 pixels on its long edge before returning the buffer. A 480 × 640 raster needs about 1.2 MB before overhead. Previews can share their parent's storage. The newest-only stream, one active evaluation, short card history and single pinned target bound retained images. No live images are written or uploaded.
+- [PhotoEvaluator](../Framer/Vision/PhotoEvaluator.swift) serializes the slower work off the main actor and reuses subject observations. [CameraViewModel](../Framer/ViewModels/CameraViewModel.swift) closes the snapshot gate during evaluation. Cancellation and generation checks discard obsolete work across mode, viewport, lens, zoom and session changes. Scene cuts clear ranking and advice. Live results taking 2.5 seconds or more are discarded. A pinned guide checks content approximately every 0.45 seconds without running the aesthetic model.
+- `AssessmentBudget.baseInterval` starts at one second. Smooth elapsed cost using 35% of the latest sample. The next interval is at least the base and increases to 2.5 times cost, capped at four seconds. Reduce the crop budget from four to two above 280 ms, then to one above 550 ms. Diagnostics report tracking frequency, request latency, assessment time, successfully returned scores, crops and interval. Display latency, rendering and session costs need separate profiling.
+
+### Local comparisons
+
+Use **Open test image…** in Debug to review the full image in Coach and compare cards in Explore. The simulator also accepts `-FramerExplore` and `-FramerFixture` with a JPEG named `FramerTest.jpg` in its app Documents directory. The [Mac command](../Tools/Analyze.swift) accepts multiple files through the same EXIF-aware test loader. Its optional `--pairs` writes local sheets only for offline evaluation, with the full image first, choices in rank order, then the center 34% of each dimension as an intentionally tight control. It reruns Vision on the control. Candidate crops use the original subject observations mapped into crop coordinates.
+
+Review each row before reading model results. Record the strongest picture, which details were lost, whether the explanation fits, and whether you would actually reframe. Include related files with and without a distraction. Keep separate examples for later checks when changing thresholds. A favorable model delta alone cannot establish a better picture.
+
+One development pass used 15 local examples from system wallpapers, user pictures, album art and two MATLAB demo street photos. No source images ship with the app. The 15 individual Mac timings had a **20.5 ms median** for assessment and discovery (0.9–40.4 ms) and **11.1 ms median** for the separate initial Vision requests (9.5–89.1 ms). Assessment excludes decoding, initial observations, control evaluation and JPEG writing. Each file ran once, with variable sizes up to 1600 pixels. These are host measurements on a tuning set.
+
+| Examples | Assessment and visual review |
+| --- | --- |
+| Sonoma Horizon, street 1 | Kept the strong landscape with its layers of mist. The promising architecture scene had no suggested alternative. The tight controls lost the hillside or skyline. |
+| Street 2 | Promising original. The first thirds option reduced empty asphalt while keeping street context. The centered option cut into the buildings and was less helpful. The tight control lost the setting. |
+| Owl, Nest, two-face album art | Kept the centered owl, eggs and portrait. Tight controls cut key features or removed context. Album art gives limited evidence for candid portrait performance. |
+| Lightning, Zen, Earth | No forced crop for the dark lightning or rippled sand. Tight controls lost branching or spiral structure. The Earth image retained dark surrounding space despite a utility flag. |
+| Piano, Mac Blue | Piano offered a tighter mirrored detail alongside the original. Mac Blue found repeated edges without a subject. The tighter pattern is a different interpretation with less surrounding context. |
+| Dahlia, Violin | Early results corrected a peripheral petal and cut instrument detail to satisfy thirds. After tuning both strong originals survived without those suggestions. |
+| Black, Yin-Yang | Blank black produced no verdict or crop. Both the full symbol and a severely cropped fragment rated strong, even though the fragment lost the recognizable whole. This is a concrete failure of symmetry as a proxy for interest. |
+
+All 51 simulator tests passed, including 18 Stage 3 tests. Debug simulator and unsigned device Release builds succeeded. The simulator displayed real pattern previews and a corresponding guide on a local test image. Live optics, thermal cost, camera responsiveness and the usefulness of suggestions still require the [field check](../README.md#stage-3-field-check). Compare real original and guided captures before tuning further.
