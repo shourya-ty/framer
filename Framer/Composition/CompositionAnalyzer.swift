@@ -7,13 +7,17 @@ struct CompositionScorer {
     var edgeMargin = 0.035
 
     func measure(_ box: CGRect, for subject: SubjectObservation) -> Placement {
+        measure(box, kind: subject.kind, confidence: subject.confidence)
+    }
+
+    func measure(_ box: CGRect, kind: SubjectObservation.Kind, confidence: Double) -> Placement {
         let x = box.midX, y = box.midY
         let target = CGPoint(x: x <= 0.5 ? 1.0 / 3 : 2.0 / 3, y: y <= 0.5 ? 1.0 / 3 : 2.0 / 3)
         let distance = hypot(x - target.x, y - target.y)
         let span = max(Double.ulpOfOne, zeroRadius - alignedRadius)
         let score = max(0, min(1, (zeroRadius - distance) / span))
         let margin = min(box.minX, box.minY, 1 - box.maxX, 1 - box.maxY)
-        return Placement(kind: subject.kind, box: box, confidence: subject.confidence,
+        return Placement(kind: kind, box: box, confidence: confidence,
                          nearestThird: target, distance: distance, alignment: score,
                          centered: hypot(x - 0.5, y - 0.5) <= centeredRadius,
                          margin: margin, nearBoundary: margin < edgeMargin)
@@ -37,7 +41,9 @@ struct CompositionAnalyzer {
             return scorer.measure(box, for: subject)
         }.sorted { a, b in
             if a.kind != b.kind { return a.kind == .face }
-            return a.box.width * a.box.height * a.confidence > b.box.width * b.box.height * b.confidence
+            if a.strength != b.strength { return a.strength > b.strength }
+            if a.center.x != b.center.x { return a.center.x < b.center.x }
+            return a.center.y < b.center.y
         }
         return Composition(subjects: subjects, horizon: scene.horizon)
     }
