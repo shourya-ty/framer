@@ -1,6 +1,6 @@
 import Foundation
 
-private extension CGRect {
+extension CGRect {
     var area: Double { isNull || isEmpty ? 0 : width * height }
 
     func iou(_ other: CGRect) -> Double {
