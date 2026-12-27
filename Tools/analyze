@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+root="$(cd "$(dirname "$0")/.." && pwd)"
+mkdir -p "$root/.build"
+xcrun swiftc -swift-version 6 -D DEBUG -module-cache-path "$root/.build/mac-cache" \
+  "$root"/Framer/Models/*.swift "$root"/Framer/Composition/*.swift \
+  "$root"/Framer/Vision/*.swift "$root"/Tools/Analyze.swift -o "$root/.build/analyze"
+exec "$root/.build/analyze" "$@"
