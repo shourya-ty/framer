@@ -1,26 +1,62 @@
 import SwiftUI
 
 struct CompositionOverlay: View {
-    let composition: Composition
-    let boxes: Bool
+    let model: CameraViewModel
+
+    private var rawBoxes: [CGRect] {
+        guard let scene = model.scene,
+              let converter = CoordinateConverter(upright: scene.imageSize,
+                                                  viewport: model.testing ? scene.imageSize : model.viewport)
+        else { return [] }
+        return scene.subjects.compactMap { converter.map($0.visionBox) }
+    }
 
     var body: some View {
-        Canvas { context, size in
-            if boxes {
-                for (index, region) in composition.subjects.enumerated().reversed() {
-                    let rect = region.box.applying(CGAffineTransform(scaleX: size.width, y: size.height))
-                    let color = index == 0 ? Color.signal : Color.white.opacity(0.75)
-                    context.stroke(Path(roundedRect: rect, cornerRadius: 6), with: .color(color),
-                                   lineWidth: index == 0 ? 1.6 : 1)
+        GeometryReader { proxy in
+            let size = proxy.size
+            if model.selecting || (model.diagnostics && model.compareBoxes) {
+                let boxes = model.selecting ? SubjectTracker.candidates(model.raw).map(\.box) : rawBoxes
+                Canvas { context, size in
+                    for box in boxes {
+                        let rect = box.applying(CGAffineTransform(scaleX: size.width, y: size.height))
+                        context.stroke(Path(rect), with: .color(model.selecting ? .signal : .orange),
+                                       style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                    }
                 }
             }
-            if let primary = composition.primary {
-                let x = primary.center.x * size.width, y = primary.center.y * size.height
-                let marker = Path(ellipseIn: CGRect(x: x - 4, y: y - 4, width: 8, height: 8))
-                context.stroke(marker, with: .color(.black.opacity(0.5)), lineWidth: 2)
-                context.fill(marker, with: .color(.signal))
+            if let subject = model.tracker.current {
+                let locked = model.tracker.locked
+                let frame = subject.box.applying(CGAffineTransform(scaleX: size.width, y: size.height))
+                Corners()
+                    .stroke(locked ? Color.signal : .white.opacity(0.86), lineWidth: locked ? 2 : 1.4)
+                    .frame(width: frame.width, height: frame.height)
+                    .overlay {
+                        Circle().fill(locked ? Color.signal : .white).frame(width: 5, height: 5)
+                    }
+                    .shadow(color: .black.opacity(0.5), radius: 1)
+                    .position(x: frame.midX, y: frame.midY)
+                    .opacity(model.tracker.misses == 0 ? 1 : 0.4)
+                    .animation(.linear(duration: 0.09), value: frame)
+                    .id(model.tracker.switches)
+            }
+            if model.diagnostics { DiagnosticsView(model: model).padding(8) }
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+private struct Corners: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        let length = min(16, rect.width / 4, rect.height / 4)
+        for x in [rect.minX, rect.maxX] {
+            for y in [rect.minY, rect.maxY] {
+                path.move(to: CGPoint(x: x + (x == rect.minX ? length : -length), y: y))
+                path.addLine(to: CGPoint(x: x, y: y))
+                path.addLine(to: CGPoint(x: x, y: y + (y == rect.minY ? length : -length)))
             }
         }
+        return path
     }
 }
 
@@ -28,22 +64,48 @@ struct DiagnosticsView: View {
     let model: CameraViewModel
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            if let scene = model.scene, let composition = model.composition {
+        VStack(alignment: .leading, spacing: 3) {
+            if !model.testing {
+                Text(model.controls.lens)
+                Text(String(format: "HW %.2f   UI %.2f×", model.controls.zoom,
+                            model.controls.scale.displayed(model.controls.zoom)))
+            }
+            if let scene = model.scene {
                 let speed = model.testing ? "still" : model.rate.map { String(format: "%.1f Hz", $0) } ?? "— Hz"
                 Text("\(speed)  ·  \(String(format: "%.0f ms", scene.latencyMS))")
                 Text("Faces \(scene.subjects.filter { $0.kind == .face }.count)  Regions \(scene.subjects.filter { $0.kind == .salient }.count)")
-                if let primary = composition.primary {
-                    Text(String(format: "%@  (%.2f, %.2f)", primary.kind.rawValue, primary.center.x, primary.center.y))
+                Text("Switches \(model.tracker.switches)  Misses \(model.tracker.misses)")
+                if model.compareBoxes { Text("Dashed = raw · corners = stable").foregroundStyle(.orange) }
+                if let primary = model.tracker.current {
+                    Text(String(format: "%@ (%.2f, %.2f)", primary.kind.rawValue, primary.center.x, primary.center.y))
                     Text(String(format: "Thirds %.0f%%  d %.3f", primary.alignment * 100, primary.distance))
-                } else { Text("No visible subject") }
+                }
                 Text(scene.horizon.map { String(format: "Roll %+.1f°  conf %.2f", $0.clockwiseDegrees, $0.confidence) } ?? "Horizon —")
                 if let advice = model.advice { Text(advice.measurement) }
                 if !scene.failures.isEmpty { Text("Unavailable: " + scene.failures.joined(separator: ", ")) }
-            } else { Text(model.analysisFailed ? "Vision failed" : "Waiting for frames") }
+            } else {
+                Text(model.analysisFailed ? "Vision failed" : model.coaching ? "Waiting for frames" : "Vision off")
+            }
         }
         .font(.caption2.monospaced())
-        .padding(10)
+        .padding(9)
         .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 8))
+    }
+}
+
+struct ThirdsGrid: View {
+    var body: some View {
+        Canvas { context, size in
+            var path = Path()
+            for fraction in [1.0 / 3, 2.0 / 3] {
+                let x = fraction * size.width
+                let y = fraction * size.height
+                path.move(to: CGPoint(x: x, y: 0))
+                path.addLine(to: CGPoint(x: x, y: size.height))
+                path.move(to: CGPoint(x: 0, y: y))
+                path.addLine(to: CGPoint(x: size.width, y: y))
+            }
+            context.stroke(path, with: .color(.white.opacity(0.52)), lineWidth: 0.7)
+        }
     }
 }
