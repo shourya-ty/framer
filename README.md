@@ -1,53 +1,64 @@
 # Framer
 
-A portrait iPhone camera with live, on-device composition coaching. Stage 1 covers capture and review. Stage 2 adds Vision observations, visible-frame geometry, and one suggestion at a time. The [implementation guide](docs/IMPLEMENTATION_GUIDE.md) walks through the algorithms and their tradeoffs.
+An iPhone camera with optional on-device composition coaching. Stage 2.5 adds stable subject selection, zoom, exposure, flash, a self-timer and a portrait 3:4 viewfinder. See the [implementation guide](docs/IMPLEMENTATION_GUIDE.md) for the pipeline, decisions and limitations.
 
 ## Run
 
-1. Open `Framer.xcodeproj` in Xcode with Swift 6 and an iOS SDK. The deployment target is iOS 17. The project uses Xcode 16-style synchronized folders.
-2. Choose the **Framer** scheme. A Debug simulator run opens the built-in test scene.
-3. For a physical iPhone, select your signing team in **Signing & Capabilities** and replace `com.example.Framer` in `App.xcconfig` with a unique bundle identifier. Select the phone, run, and grant camera access.
-4. Hold the phone upright. Tap the preview to focus and meter. Tap the shutter to review, then **Retake** to discard or **Save** to add the original to Photos. Save requests add-only access.
+1. Open `Framer.xcodeproj` in Xcode with Swift 6 and an iOS SDK. Select **Framer**. The deployment target is iOS 17. The project uses Xcode 16-style synchronized folders.
+2. On a configured iPhone, select the phone and press **⌘R**. Keep your existing signing settings. For a fresh checkout without signing, choose your team and a unique bundle identifier under **Signing & Capabilities**.
+3. Allow camera access, hold the phone upright and take a photo. **Retake** discards the shot. **Save** requests add-only Photos access and writes the original file.
 
-The top grid button switches the thirds guide. The bulb toggles coaching and inference, and the dashed rectangle toggles boxes. A small dot marks the provisional primary subject. The top bar shows a roll correction only when a horizon is supported. Open **… → Diagnostics** for measured completion frequency, Vision request time, region counts, primary coordinates, thirds alignment, horizon evidence, and the reason for the selected advice.
+## Using the camera
 
-All processing is local. Live frames are neither written to disk nor transmitted. A captured photo stays in memory through review. There are no API keys, packages, custom models, network services, or analytics.
+**PHOTO** keeps camera controls available and stops live Vision analysis. **COACH** is the initial mode and adds a single primary subject, one suggestion at a time and a level reading when supported.
+
+| Action | Control |
+| --- | --- |
+| Focus and meter | Tap the subject. A yellow square marks the tap. |
+| Choose a coaching subject | In Coach, hold for about 0.4 seconds. Lift inside a dashed candidate. Green corners indicate a composition lock. Tap **Release** to return to automatic selection. Focus and exposure stay independent. |
+| Zoom | Pinch or tap a device-specific preset. Pinch values between presets appear separately. Available focal lengths vary. AVFoundation can use digital crop or change the physical lens according to scene conditions. |
+| Adjust brightness | Tap **±**, drag the exposure compensation slider, tap the EV value to reset, then tap the checkmark. |
+| Flash and timer | Use the top-left controls. Flash choices depend on hardware. Set the timer to off, 3 or 10 seconds. Tap the shutter during a countdown to cancel. |
+| Grid and diagnostics | The grid is independent of coaching. Under **…**, enable **Diagnostics**, then **Compare raw boxes** to see orange Vision rectangles beside the stabilized corners. |
+| Revisit a photo | The lower-left thumbnail opens the most recent saved preview from this app session. Retaken photos are discarded. No library browsing permission is needed. |
+
+The app uses only native Apple frameworks. It keeps live buffers on the serial frame queue and never saves or uploads them. It uses an in-memory preview for the thumbnail. No credentials, dependencies, custom models or backend are required.
 
 ## Data flow
 
 ```text
 Rear camera → AVCaptureSession                         CameraService actor
-                 ├─ preview layer ───────────────────→ SwiftUI viewfinder
+                 ├─ preview layer ───────────────────→ 3:4 viewfinder
                  ├─ photo output → original + preview → review → Save → Photos
                  └─ video data output                 serial frame queue
-                         ↓
-                   FrameSampler → VisionAnalyzer
-                         ↓ newest observation only
-              CameraViewModel                         main actor
-                         ↓
-              CoordinateConverter → CompositionAnalyzer
-                         ↓
-              GuidanceFilter + RecommendationEngine → overlays and advice
-
-Debug still → ImageIO → same Vision and composition code, single observation
+                        ↓ Coach only, sampled at up to 4 Hz
+                 VisionAnalyzer + scene change sample
+                        ↓ newest observation only
+                 CameraViewModel                       main actor
+                        ↓
+                 CoordinateConverter → CompositionAnalyzer
+                        ↓
+                 SubjectTracker → stabilized geometry → overlay
+                        ↓
+                 GuidanceFilter + RecommendationEngine → advice
 ```
 
 ## Static images
 
-A Debug build provides **… → Open test image…**, **Sample scene**, and **Return to camera**. Choose an image from Files. The image is oriented with ImageIO, displayed in full, and analyzed once. It bypasses live temporal filtering and has no Hz value. Debug images cannot be saved through the capture flow.
+Debug builds provide **… → Open test image…**, **Sample scene** and **Return to camera**. The simulator starts with a generated image. Files are oriented, displayed in full and analyzed once. A still has no live frequency or temporal history. The two-mode control switches coaching visibility for the sample. Debug samples are separate from the photo capture flow.
 
-For a second local path, run the same analyzer on a Mac with Xcode and macOS 14 or later. The first command uses the generated sample. The second takes a local image.
+For an independent local check on a Mac with Xcode and macOS 14 or later, run the same Vision and composition code from Terminal or VS Code.
 
 ```sh
 Tools/analyze
 Tools/analyze "/path/to/test-image.jpg"
 ```
 
-Vision can produce different results across OS versions and compute devices. On the iOS 27.2 simulator used here the requests completed but found no subject in the sample. Running the Mac command on that scene detected a region around the boat. No sample boxes or horizon estimates are hard-coded. Use the Mac command or a physical phone to cross-check an empty simulator result.
+On the tested iOS 27.2 simulator, Vision completed the requests but could return no subject on the sample. The Mac command found the boat. There are no baked-in detections. Use the Mac command or a device to investigate empty simulator results.
 
 ## Automated checks
 
-Use **Product → Test** or choose an installed simulator by name in the command below.
+Use **Product → Test** or choose an installed simulator by name.
 
 ```sh
 xcrun simctl list devices available
@@ -58,30 +69,28 @@ xcodebuild -project Framer.xcodeproj -scheme Framer -configuration Release \
   -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build
 ```
 
-| Stage | Implemented | Verified here | Needs an iPhone |
-| --- | --- | --- | --- |
-| 1 | Session, access, rear preview, tap controls, grid, still capture, review, save and recovery | Simulator build, two initial sampler tests, then EXIF review orientation and preservation of original bytes | Camera permissions, focus, metering, session recovery, output resolution, add-only Photos |
-| 2 | Vision, region selection, scoring, horizon gating, prioritized and stabilized advice, overlays and diagnostics | 18 tests total passed in Debug on an iPhone 18 Pro simulator running iOS 27.2 with Xcode 27.3. The unsigned iPhone Release build succeeded. The simulator UI and Mac sample command were also exercised. | Real-world localization and direction, horizon reliability, cadence, heat and preview smoothness |
+Stage 2.5 passed 33 tests on an iPhone 18 Pro simulator with Xcode 27.3, including all 18 earlier tests. An unsigned iPhone Release build succeeded. Tests cover deterministic geometry, subject association, jitter, switching, motion, lock loss, reacquisition, scene differences, zoom scales, late results, scoring, advice, sampling and EXIF loading. A simulator cannot validate the physical optics, flash or capture timing.
 
-The tests cover exact intersections, custom thresholds, centering, cropped regions, mirroring, competing subjects, advice priority, missing evidence, switching and expiration of tips, sampling discontinuities, real Vision request execution on synthetic inputs, and EXIF loading. Vision smoke tests check request execution and a blank frame. Detection accuracy on photos remains a separate validation task.
+## Manual iPhone checklist
 
-## Physical iPhone checklist
+Record the device model, OS, lighting, active lens and any differences between the preview and full saved photo. Use subjects you have permission to photograph.
 
-Record device, OS, lighting and scene for each run. Use only test subjects and images you have permission to photograph.
+### Camera and capture
 
-### Stage 1
+- [ ] Deny camera access, follow the Settings link, grant access and return. Confirm a single upright preview. Repeat after locking the phone, backgrounding, a camera interruption and review.
+- [ ] Tap near, distant, bright and dark objects. Check the yellow marker, focus and metering. Drag EV both ways, reset to zero and compare preview and saved brightness.
+- [ ] In both modes, pinch slowly and quickly across the range. Tap every offered preset, reverse a ramp and return to 1×. Compare the hardware factor, displayed value and active camera in Diagnostics. Try a single-wide phone and a multi-camera phone when available.
+- [ ] Repeat lens transitions in daylight, low light and close focus. Confirm old boxes and advice clear and do not reappear at stale positions. Check that a new detection follows the same subject location on the preview.
+- [ ] Position text or a grid near all four edges. Compare framing, orientation and zoom with the saved original at each preset. Inspect delivered pixel dimensions in Photos. Check a portrait scene for geometric distortion near the edges.
+- [ ] Try available flash modes, including Auto in both bright and dark scenes. Verify flash behavior at capture and disabled controls on unsupported hardware.
+- [ ] Take immediate, 3-second and 10-second shots. Cancel by tapping the shutter again and by backgrounding during countdown. Check rapid taps, review, Retake, Save, denied Photos access and a retry after granting permission.
+- [ ] Open the thumbnail after saving. Verify Retake leaves the previous saved thumbnail intact and starting a new session clears it.
 
-- [ ] On a fresh install deny the camera prompt. Verify the Settings link, grant access, return, and confirm a single live preview. Check the restricted or unavailable path where possible.
-- [ ] Tap a near subject, then a distant bright subject. Confirm the focus marker lands under the tap and observe focus and exposure changes where supported.
-- [ ] Check the upright rear view, grid and saved orientation on an asymmetric scene with text. Review should show the full still, which can extend beyond the aspect-fill preview.
-- [ ] Take several shots. Check that rapid taps cannot start duplicate captures, Retake leaves Photos unchanged, and Save adds one full-size image. Compare the saved pixel dimensions with the selected format’s maximum and record differences.
-- [ ] Deny Photos access, verify the review survives the error, grant add-only access in Settings and retry.
-- [ ] Lock, unlock, background and foreground repeatedly, including during review. Interrupt the camera with a call or another camera user. Confirm stop, resume or recovery messaging and no frozen shutter.
+### Coaching and stability
 
-### Stage 2
-
-- [ ] Move a face or distinct object between grid intersections, the center and the visible edges. Check that the marker, margin advice and directions follow the subject. Test multiple faces, partial crops and completely hidden objects.
-- [ ] Check an outdoor distant horizon. Roll both ways and verify the indicated phone rotation reduces the tilt. Try a blank wall, an obscured horizon and rapid movement. Missing or unstable evidence should suppress leveling.
-- [ ] Move just across a threshold for one sample, then hold the new placement. Verify only one tip is shown and stale advice clears after evidence disappears.
-- [ ] Toggle the grid, boxes, coaching and diagnostics independently. With coaching off, keep capturing and confirm that Vision work stops.
-- [ ] Observe Hz and latency during a sustained run and with busy scenes. Compare preview responsiveness with coaching on and off. Use Instruments to inspect CPU, memory, thermal behavior and dropped frames. Record observed results separately for each device.
+- [ ] Compare raw boxes and stabilized corners on a stationary subject. Revisit a scene and record which subject is selected. Move a subject steadily, then pan quickly to a different scene.
+- [ ] Frame two similar subjects. Vary their apparent sizes briefly, then persistently. Confirm switches require sustained evidence. Check a face within a larger salient region.
+- [ ] Hold and lift on the secondary subject, confirm green corners, tap elsewhere to focus and verify the lock stays. Tap Release. Repeat with brief occlusion, prolonged disappearance and a new scene. A new subject must never inherit the lock after loss.
+- [ ] Check centered, thirds and edge placements. Roll both ways near a visible horizon. Confirm a single appropriate tip and silence when evidence disappears.
+- [ ] Switch to Photo during inference and back to Coach. Confirm boxes and advice clear immediately, grid and camera controls continue working, and Diagnostics reports Vision off in Photo.
+- [ ] Measure Hz and Vision latency during sustained use with both modes. Compare responsiveness, heat, CPU, memory and dropped frames in Instruments. Record real device results separately from synthetic timings.

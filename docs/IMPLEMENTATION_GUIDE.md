@@ -6,9 +6,9 @@ Follow one tap through the capture path, then follow one frame through the coach
 
 ### A session is a graph
 
-[CameraService](../Framer/Camera/CameraService.swift) owns the input and outputs. An `AVCaptureDevice` represents the rear wide-angle hardware. An `AVCaptureDeviceInput` connects it to an `AVCaptureSession`. The session negotiates a format and moves media through connections to the preview and outputs.
+[CameraService](../Framer/Camera/CameraService.swift) owns the input and outputs. An `AVCaptureDevice` represents a rear virtual multi-camera device or the standalone wide camera. An `AVCaptureDeviceInput` connects it to an `AVCaptureSession`. The session negotiates a format and moves media through connections to the preview and outputs.
 
-`configure()` selects the photo preset, checks that each component can be added, and installs it between `beginConfiguration()` and `commitConfiguration()`. The deferred cleanup removes partial inputs and outputs on failure. The service configures once and reuses the session across stops.
+`configure()` discovers compatible rear cameras. For each candidate, `install(_:on:)` selects the photo preset, checks that each component can be added, and installs it between `beginConfiguration()` and `commitConfiguration()`. The deferred cleanup removes partial inputs and outputs on failure. The service configures once and reuses the session across stops.
 
 Each consumer has a separate job.
 
@@ -41,7 +41,7 @@ A tap arrives in viewfinder points. `captureDevicePointConverted(fromLayerPoint:
 
 `capture()` rejects overlapping shots. It retains a [PhotoCapture](../Framer/Camera/PhotoCapture.swift) delegate while awaiting AVFoundation. The processing callback obtains the file bytes. The terminal callback resumes the continuation exactly once, including a failure before processing. ImageIO creates an upright review image capped at 2048 pixels on its long edge, off the main thread.
 
-`ReviewPhoto.save()` asks Photos for add-only access, then hands the original encoded bytes to a creation request. Retake releases the in-memory review. A failed save keeps it available. The coaching pipeline never analyzes that capture.
+`ReviewPhoto.save()` asks Photos for add-only access, then hands the original encoded bytes to a creation request. A successful save retains just the preview for the recent-photo button. Retake releases the current in-memory review. A failed save keeps it available. The coaching pipeline never analyzes that capture.
 
 ### Sampling and backpressure
 
@@ -49,7 +49,7 @@ A tap arrives in viewfinder points. `captureDevicePointConverted(fromLayerPoint:
 
 The sampler limits *starts*. The serial delegate and synchronous Vision calls limit *concurrency*. If a request takes longer than the interval, `alwaysDiscardsLateVideoFrames` lets old frames fall away. A slow pass can reduce throughput. No task is queued per frame. The viewfinder keeps its independent preview path. A newest-only `AsyncStream` also bounds completed results waiting for SwiftUI.
 
-A generation number changes when the viewport, camera status or coaching state changes. An old result cannot overwrite the new view. Results more than a second old on delivery are ignored. A 1.25-second absence of updates clears the display and filter history.
+A generation number changes with viewport, camera status, coaching, lens or zoom changes. An old result cannot overwrite the new view. Results more than a second old on delivery are ignored. A subject expires after 0.75 seconds without a match. Without a subject, 1.25 seconds of silence clears other readings.
 
 ### Verification boundary
 
@@ -94,11 +94,11 @@ height = B.height / visibleHeight
 
 For a 600 × 300 image filling a 300 × 300 square, the visible x range is 0.25 through 0.75. The Vision box `(0.125, 0.25, 0.25, 0.25)` clips to the left edge and maps to `(0, 0.50, 0.25, 0.25)`. Its visible center is `(0.125, 0.625)`. A wholly hidden box disappears. For a mirrored preview the formula uses `visible.maxX − B.maxX` in the x numerator. The rear feed is unmirrored.
 
-[CompositionOverlay](../Framer/Views/CompositionOverlay.swift) multiplies those normalized coordinates by the same view’s width and height. The still-image overlay is attached directly to the fitted image so letterboxing stays outside the measurement area. The live view can crop the edges of the sensor image. Review shows the full photo.
+[CompositionOverlay](../Framer/Views/CompositionOverlay.swift) multiplies those normalized coordinates by the same view’s width and height. The still-image overlay is attached directly to the fitted image so letterboxing stays outside the measurement area. The live preview is constrained to 3:4 to reduce the difference from a portrait still. Aspect-fill can still crop video buffers of a different shape. Review shows the full photo.
 
 ### Selecting a subject and scoring thirds
 
-[CompositionAnalyzer](../Framer/Composition/CompositionAnalyzer.swift) filters out weak faces below 0.55 confidence and salient regions below 0.35. Visible area must cover 0.2% through 85% of the preview. At least 35% of the original box must remain visible. These are initial heuristics. The remaining candidates are sorted with faces first, then by visible area times confidence within a kind. The first is provisional. The other boxes remain available. Overlapping face and saliency regions can describe the same person.
+[CompositionAnalyzer](../Framer/Composition/CompositionAnalyzer.swift) filters out weak faces below 0.55 confidence and salient regions below 0.35. Visible area must cover 0.2% through 85% of the preview. At least 35% of the original box must remain visible. These are initial heuristics. The remaining candidates are sorted with faces first, then by visible area times confidence within a kind. A deterministic position tie-breaker favors the leftmost then uppermost box. This ranking seeds the tracker and supplies challengers. The tracker decides which region reaches the overlay and guidance.
 
 `CompositionScorer.measure` chooses the nearest of ⅓ and ⅔ independently on each axis. Ties go toward the top or left. It measures normalized Euclidean distance from the visible box center to that intersection. Each axis represents a fraction of the corresponding frame dimension.
 
@@ -134,8 +134,52 @@ Between thresholds the relevant rule stays quiet. A subject centered at `(0.20, 
 
 ### Verification, performance and limits
 
-The complete suite passed 18 tests on the simulator. Tests include a flat pixel buffer, a real Vision pass on the generated sailboat, EXIF orientation, crop geometry, threshold boundaries, priorities and temporal behavior. During development an attention-based fallback returned the same region for blank and unrelated inputs on this simulator. It was removed. The retained objectness request found the boat on macOS and returned no region on this simulator. Empty observations are valid and produce no invented overlay.
+The original 18 Stage 1 and 2 tests passed on the simulator. Tests include a flat pixel buffer, a real Vision pass on the generated sailboat, EXIF orientation, crop geometry, threshold boundaries, priorities and temporal behavior. During development an attention-based fallback returned the same region for blank and unrelated inputs on this simulator. It was removed. The retained objectness request found the boat on macOS and returned no region on this simulator. Empty observations are valid and produce no invented overlay.
 
 Diagnostics use monotonic uptime around the synchronous Vision requests and elapsed time across up to nine successful completion timestamps. For example, five completions spanning one second imply four intervals per second. Static input shows a single latency. These measurements exclude display latency and are not a camera frame-rate benchmark.
 
 The unsigned Release build checks device compilation only. Validate real detections, overlay registration, rotation direction, throughput, battery and thermal costs using the README checklist. The coordinate model assumes matching optics and a centered aspect-fill crop. Hardware-specific stabilization or field-of-view differences deserve calibration. Future refinements within these stages include tuning evidence thresholds on diverse local images, improving primary-subject continuity in groups and measuring how sampling cadence affects heat on older phones.
+
+## Stage 2.5 — Camera experience and subject stability
+
+### Why the box moved
+
+Tracing a frame through the previous code exposed two independent effects. Vision redetects regions in each sample, so the coordinates can vary even with a still camera. Sorting by source, area and confidence then choosing index zero every time also lets two similar candidates exchange places. The overlay displayed every raw location. The scorer is deterministic and the existing temporal filter stabilizes only the recommendation. A stable sentence could therefore accompany a moving rectangle.
+
+The new path adds [SubjectTracker](../Framer/Composition/SubjectTracker.swift) between the existing analyzer and the view model. It uses value-type geometry from the current and previous observations. Matching adds no Vision requests and stores no camera frames. The [overlay](../Framer/Views/CompositionOverlay.swift) and advice both use the resulting placement. The optional dashed orange diagnostics show mapped detections before filtering, including low-confidence regions. Switch and miss counters describe the current tracking run.
+
+### From candidates to a stable primary
+
+1. **Remove duplicates.** Prefer the face when a salient box covers at least 70% of that face or their intersection over union reaches 0.45. Keep the other faces and distinct regions. A foreground body containing several faces can therefore yield multiple selectable faces.
+2. **Find a match.** Compare each eligible candidate with the last raw primary. Intersection over union is the area shared by the two boxes divided by the area of their union. Reject very different sizes, large jumps, and candidates with both poor overlap and excessive center distance. Changing detection source requires strong overlap and similar size.
+3. **Choose deliberately.** Rank possible matches by 45% overlap, 30% center proximity, 15% area similarity and a 10% same-source bonus. For automatic selection a challenger needs three consecutive observations and either a face advantage over saliency or over 1.4 times the incumbent’s area-weighted confidence. Changing challengers resets the streak. These defaults live in `SubjectTracker.Tuning`.
+4. **Smooth and remeasure.** Blend each coordinate and extent using `old + weight × (new − old)`. The new sample contributes 26% for motion up to 0.009 normalized units, rising to 88% by 0.064. A center moving from 0.300 to 0.306 displays near 0.302. A jump from 0.300 to 0.380 displays near 0.370. Matching uses the last raw box so a moving subject can keep up. The scorer remeasures the blended box. A short 90 ms presentation transition softens the gaps between sampled frames.
+5. **Bound missing evidence.** During at most two missed samples, retain a dimmed box and suspend subject-based tips. Expire the lock and geometry after 0.75 seconds without a match, even if frames stop completely. Reset advice on switches. A reacquired region after expiry starts a fresh automatic selection.
+
+A manual lock prevents stronger challengers from displacing a matched region. [ViewfinderGestures](../Framer/Views/ViewfinderGestures.swift) separates single tap, hold and pinch. During a hold, green dashed regions show the eligible targets. The smallest candidate containing the lift point wins. The release button restores normal competition. No focus mode or exposure mode changes as a result of selecting a coaching subject.
+
+Nearby similar objects can cross, a subject can move beyond the association gates, and a face can cease to be detectable. A lock is a geometric hypothesis with bounded memory. Reopening a scene starts a new selection. Compare results with diagnostics before tuning for specific scenes.
+
+### Scene and geometry changes
+
+The sampled frame delegate reads an 8 × 8 pattern of luminance values from supported bi-planar YUV buffers. The scene check compares the mean absolute difference after subtracting a global brightness shift. A structural change above 46 luma units or a brightness shift above 85 clears history. This coarse heuristic can miss similar-looking cuts or reset during rapid pans. Matching and expiry still work on other pixel formats. The app retains only these small numeric summaries and observations.
+
+The frame settings lock holds a generation number, viewport and enabled flag. A zoom gesture closes the gate and clears association. Presets wait for the device ramp. A 140 ms settling delay avoids using frames from the transition. Observing `activePrimaryConstituent` also catches automatic lens changes during focus or low light. Its callback immediately invalidates the generation, then the main actor resets state and refreshes controls. An old Vision result fails the generation check even if it finishes after the new view appears. Photo mode leaves the preview and shutter live but skips the sampled analysis work.
+
+### Real zoom and still quality
+
+[CameraService](../Framer/Camera/CameraService.swift) tries triple, dual-wide and dual virtual cameras with a wide constituent and reported transition factors, then the rear wide camera. Each candidate must accept the input, photo output, frame output and portrait configuration. A failed setup rolls back before another attempt. The photo preset, highest advertised dimensions for the selected format and quality priority remain in effect. Actual still resolution and lens choice are system decisions.
+
+[ZoomScale](../Framer/Camera/CameraControls.swift) keeps all requests in hardware units. The displayed value equals hardware zoom times the [system display multiplier](https://developer.apple.com/documentation/avfoundation/avcapturedevice/displayvideozoomfactormultiplier) on iOS 18 and later. On iOS 17 the wide camera’s position in the constituent array identifies its reference factor using [virtual-device switch factors](https://developer.apple.com/documentation/avfoundation/avcapturedevice/virtualdeviceswitchovervideozoomfactors). For a virtual camera with factors 1, 2 and 6 and wide index 1, hardware 2 defaults to displayed 1×. The presets display 0.5×, 1× and 3×. A device reporting an additional native sensor crop at hardware 4 can also expose 2×. A single wide camera with no extra factors offers just its 1× reset plus pinch within bounds.
+
+Pinches set `videoZoomFactor` from the gesture’s starting zoom. Presets use the hardware ramp. Both are serialized on the camera actor with a device configuration lock. A newer gesture can supersede a pending ramp. The zoom applies upstream of preview, still capture and video analysis, so applying any extra scale to the overlay would double-count the crop. Presets describe fields of view. They do not guarantee optical magnification or force the phone to use a specific lens in poor light.
+
+### Shutter and exposure
+
+Exposure compensation changes the autoexposure target within the active device’s bias range. The EV slider sends ordered requests to the camera actor and tapping the EV value resets it. Flash choices come from `AVCapturePhotoOutput.supportedFlashModes` and are rechecked per shot. The timer counts down asynchronously and can be cancelled by the shutter, an interruption or leaving the app. At zero the usual single-shot capture path runs. Saving keeps the latest review image in memory for quick inspection without reading the photo library.
+
+### What was measured
+
+The 18 original tests and 15 new tests passed on the iPhone 18 Pro simulator. Deterministic sequences exercise rank churn, switching, jitter, motion, lock and release, occlusion, scene differences and stale results. Zoom tests use synthetic hardware descriptions. Both the Debug simulator and unsigned iPhone Release builds succeeded. Layout checks included the sample image and a temporary synthetic viewfinder fixture.
+
+In one Debug simulator run, the median of ten samples was about 2.0 ms for **1,000** association updates with four candidates per update. This isolates tracking and excludes Vision, rendering and camera I/O. One separate run of `Tools/analyze` measured 201.8 ms for Vision on the synthetic sailboat on the host Mac. Neither measurement predicts live iPhone performance. Use the [physical-device checklist](../README.md#manual-iphone-checklist) to evaluate lens handoffs, stabilization, tap and hold behavior, capture quality and sustained performance.
