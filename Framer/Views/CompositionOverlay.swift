@@ -24,7 +24,7 @@ struct CompositionOverlay: View {
                     }
                 }
             }
-            if let subject = model.tracker.current {
+            if model.coaching, let subject = model.tracker.current {
                 let locked = model.tracker.locked
                 let frame = subject.box.applying(CGAffineTransform(scaleX: size.width, y: size.height))
                 Corners()
@@ -81,10 +81,22 @@ struct DiagnosticsView: View {
                     Text(String(format: "Thirds %.0f%%  d %.3f", primary.alignment * 100, primary.distance))
                 }
                 Text(scene.horizon.map { String(format: "Roll %+.1f°  conf %.2f", $0.clockwiseDegrees, $0.confidence) } ?? "Horizon —")
-                if let advice = model.advice { Text(advice.measurement) }
+                if let result = model.discovery {
+                    let value = result.original
+                    let m = value.metrics
+                    Text(value.learned.map { String(format: "Apple %+.2f", $0.overall) + ($0.utility ? " utility" : "") } ?? "Rules only")
+                    Text(String(format: "Appeal %.2f · risk %.2f", value.appeal, value.framingRisk))
+                    Text(String(format: "Light %.2f · contrast %.2f", m.brightness, m.contrast))
+                    Text(String(format: "Dark %.2f · bright %.2f", m.shadows, m.highlights))
+                    Text(String(format: "Detail %.2f · quiet %.2f", m.fineDetail, m.quietArea))
+                    Text(String(format: "Rhythm %.2f · edge %.2f", m.repetition, m.borderEnergy))
+                    Text(String(format: "Balance %.2f · mirror %.2f", m.balance, m.symmetry))
+                    Text(String(format: "%.0f ms · %d crops · %d scores", result.elapsed * 1000, result.evaluated, result.requests))
+                    if !model.testing { Text(String(format: "Interval %.1fs", model.budget.interval)) }
+                }
                 if !scene.failures.isEmpty { Text("Unavailable: " + scene.failures.joined(separator: ", ")) }
             } else {
-                Text(model.analysisFailed ? "Vision failed" : model.coaching ? "Waiting for frames" : "Vision off")
+                Text(model.analysisFailed ? "Vision failed" : model.mode.analyzes ? "Waiting for frames" : "Vision off")
             }
         }
         .font(.caption2.monospaced())

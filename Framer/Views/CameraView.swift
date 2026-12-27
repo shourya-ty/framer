@@ -65,7 +65,11 @@ struct CameraView: View {
         }
         #if targetEnvironment(simulator)
         .task {
-            if !model.testing { model.loadImage(nil) }
+            guard !model.testing else { return }
+            let args = ProcessInfo.processInfo.arguments
+            if args.contains("-FramerExplore") { model.mode = .explore }
+            let fixture = URL.documentsDirectory.appendingPathComponent("FramerTest.jpg")
+            model.loadImage(args.contains("-FramerFixture") ? fixture : nil)
         }
         #endif
         #endif
@@ -222,6 +226,7 @@ struct CameraView: View {
         ZStack(alignment: .topTrailing) {
             Color.clear
             if model.grid { ThirdsGrid().allowsHitTesting(false) }
+            if model.mode == .explore { ExploreOverlay(model: model) }
             if model.coaching || model.diagnostics { CompositionOverlay(model: model) }
             ViewfinderGestures(model: model) { point in
                 focusPoint = point
@@ -265,18 +270,16 @@ struct CameraView: View {
             if model.selecting { Text("Lift on a subject to lock") }
             else if let hint = model.hint { Text(hint) }
             else if model.countdown != nil { Text("Tap shutter to cancel") }
-            else if let advice = model.advice { Text(advice.text).foregroundStyle(Color.signal) }
             else if model.analysisFailed { Text("Analysis unavailable") }
-            else if model.tracker.locked { Text(model.tracker.misses > 0 ? "Finding subject…" : "Subject locked") }
-            else if !model.raw.isEmpty { Text("Hold a subject to lock") }
-            else if model.testing { Text(model.coaching ? "No clear composition cue" : "Coaching off") }
+            else if model.mode == .explore { ExplorePanel(model: model) }
+            else if model.coaching { CoachVerdict(model: model) }
             else { Color.clear.frame(height: 1) }
         }
         .foregroundStyle(.secondary)
         .font(.subheadline.weight(.medium))
         .multilineTextAlignment(.center)
         .padding(.horizontal, 12)
-        .frame(minHeight: 40)
+        .frame(height: model.mode == .explore ? 84 : 52)
     }
 
     private var controls: some View {
@@ -340,25 +343,24 @@ struct CameraView: View {
 
     private var modes: some View {
         HStack(spacing: 0) {
-            mode("PHOTO", coach: false)
-            mode("COACH", coach: true)
+            ForEach(CameraMode.allCases, id: \.self) { mode($0) }
         }
         .padding(.vertical, 4)
         .disabled(model.busy || model.countdown != nil)
     }
 
-    private func mode(_ name: String, coach: Bool) -> some View {
+    private func mode(_ value: CameraMode) -> some View {
         Button {
-            if model.coaching != coach { model.coaching = coach }
+            model.mode = value
         } label: {
-            Text(name).font(.caption.weight(.semibold)).tracking(1.8)
-                .foregroundStyle(model.coaching == coach ? Color.signal : .white.opacity(0.65))
+            Text(value.rawValue.uppercased()).font(.caption.weight(.semibold)).tracking(1.8)
+                .foregroundStyle(model.mode == value ? Color.signal : .white.opacity(0.65))
                 .frame(width: 100, height: 44)
                 .background {
-                    if model.coaching == coach { Capsule().fill(.white.opacity(0.08)).padding(.vertical, 5) }
+                    if model.mode == value { Capsule().fill(.white.opacity(0.08)).padding(.vertical, 5) }
                 }
         }
-        .accessibilityAddTraits(model.coaching == coach ? .isSelected : [])
+        .accessibilityAddTraits(model.mode == value ? .isSelected : [])
     }
 }
 

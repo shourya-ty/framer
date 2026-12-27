@@ -1,5 +1,6 @@
 import AVFoundation
 import os
+import CoreImage
 
 struct FrameSampler {
     private let interval: Double
@@ -22,9 +23,11 @@ struct AnalysisSettings: Sendable, Equatable {
     var viewport = CGSize.zero
     var enabled = false
     var generation = 0
+    var nextAssessment = 0.0
 
     mutating func invalidate(viewport: CGSize, enabled: Bool) {
         generation += 1
+        nextAssessment = 0
         self.viewport = viewport
         self.enabled = enabled && viewport.width > 0 && viewport.height > 0
     }
@@ -40,6 +43,7 @@ struct AnalysisResult: Sendable {
     let frequency: Double?
     let completed: Double
     var signature: SceneSignature? = nil
+    var snapshot: CGImage? = nil
 }
 
 // The delegate's mutable state belongs exclusively to the serial output
@@ -47,6 +51,8 @@ struct AnalysisResult: Sendable {
 final class FrameProcessor: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     private let settings: OSAllocatedUnfairLock<AnalysisSettings>
     private let results: AsyncStream<AnalysisResult>.Continuation
+    private let renderer = CIContext(options: [.cacheIntermediates: false])
+    private var lastSnapshot = -Double.infinity
     private var sampler: FrameSampler
     private var generation = -1
     private var completions: [Double] = []
@@ -69,13 +75,29 @@ final class FrameProcessor: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
             let now = ProcessInfo.processInfo.systemUptime
             if config.generation != generation {
                 completions.removeAll()
+                lastSnapshot = -.infinity
                 generation = config.generation
             }
             if scene != nil { completions.append(now) }
             completions = Array(completions.suffix(9))
             let duration = now - (completions.first ?? now)
             let rate = duration > 0 && completions.count > 1 ? Double(completions.count - 1) / duration : nil
-            results.yield(AnalysisResult(generation: generation, observation: scene, frequency: rate, completed: now, signature: signature))
+            var snapshot: CGImage?
+            if now >= config.nextAssessment, now - lastSnapshot >= 0.35, let scene,
+               let converter = CoordinateConverter(upright: scene.imageSize, viewport: config.viewport) {
+                lastSnapshot = now
+                // Render eagerly before returning the camera buffer. Core Image
+                // and the converter's visible rect both use bottom-left origins.
+                let upright = CIImage(cvPixelBuffer: pixels).oriented(.right)
+                let crop = converter.visible.pixels(in: scene.imageSize)
+                let factor = min(1, 640 / max(crop.width, crop.height))
+                let scaled = upright.cropped(to: crop).transformed(by: CGAffineTransform(
+                    translationX: -crop.minX, y: -crop.minY)).transformed(by: CGAffineTransform(scaleX: factor, y: factor))
+                snapshot = renderer.createCGImage(scaled, from: scaled.extent.integral, format: .RGBA8,
+                                                  colorSpace: CGColorSpaceCreateDeviceRGB(), deferred: false)
+            }
+            results.yield(AnalysisResult(generation: generation, observation: scene, frequency: rate,
+                                         completed: now, signature: signature, snapshot: snapshot))
         }
     }
 }

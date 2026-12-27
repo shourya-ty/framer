@@ -16,7 +16,27 @@ final class CameraViewModel {
             refreshAnalysis()
         }
     }
-    var coaching = true { didSet { refreshAnalysis() } }
+    var mode = CameraMode.coach {
+        didSet {
+            guard oldValue != mode else { return }
+            target = nil
+            refreshAnalysis()
+        }
+    }
+    var coaching: Bool { mode == .coach }
+    private let evaluator = PhotoEvaluator()
+    private var evaluationTask: Task<Void, Never>?
+    private var evaluationExpiry: Task<Void, Never>?
+    private var verdictFilter = VerdictFilter()
+    private var opportunities = OpportunityFilter()
+    private var guideFilter = GuideFilter()
+    private(set) var budget = AssessmentBudget()
+    private(set) var discovery: Discovery?
+    private(set) var verdict: PhotoAssessment?
+    private(set) var choices: [Opportunity] = []
+    private(set) var target: FramingTarget?
+    private(set) var alignment = GuideMatch.lost
+    private(set) var checking = false
     var diagnostics = false
     var compareBoxes = false
     var selecting = false
@@ -112,7 +132,7 @@ final class CameraViewModel {
     }
 
     private func refreshAnalysis() {
-        let enabled = coaching && status == .running && !testing && !zooming
+        let enabled = mode.analyzes && status == .running && !testing && !zooming
         let size = viewport
         camera.settings.withLock { $0.invalidate(viewport: size, enabled: enabled) }
         expiry?.cancel()
@@ -121,13 +141,15 @@ final class CameraViewModel {
         hintTask?.cancel()
         hint = nil
         #if DEBUG
-        if coaching, let image = testImage {
+        if mode.analyzes, let image = testImage, active {
             apply(image.observation, time: ProcessInfo.processInfo.systemUptime)
+            assess(image.image, source: image.observation.imageSize)
         }
         #endif
     }
 
     private func clear() {
+        resetAssessment()
         filter = GuidanceFilter()
         tracker = SubjectTracker()
         lastSignature = nil
@@ -159,6 +181,10 @@ final class CameraViewModel {
             analysisFailed = false
             rate = result.frequency
             apply(observation, time: result.completed)
+            if let snapshot = result.snapshot {
+                let visible = CoordinateConverter(upright: observation.imageSize, viewport: viewport)?.visible ?? .frame
+                assess(snapshot, source: visible.pixels(in: observation.imageSize).size)
+            }
             // Missing frames must not extend the lifetime of a stale lock.
             let remaining = tracker.current == nil ? 1.25 : tracker.tuning.maximumGap - (now - tracker.lastSeen)
             expiry = Task { [weak self] in
@@ -175,9 +201,13 @@ final class CameraViewModel {
         raw = analyzer.analyze(observation, viewport: testing ? observation.imageSize : viewport).subjects
         let wasLocked = tracker.locked
         let switches = tracker.switches
+        let hadSubject = tracker.current != nil
         tracker.update(raw, time: time, scorer: analyzer.scorer)
         if wasLocked && !tracker.locked { showHint("Subject lost · Lock released") }
-        if switches != tracker.switches || wasLocked != tracker.locked { filter = GuidanceFilter() }
+        if switches != tracker.switches || wasLocked != tracker.locked || (hadSubject && tracker.current == nil) {
+            filter = GuidanceFilter()
+            if coaching { resetAssessment() }
+        }
         updateGuidance()
     }
 
@@ -199,18 +229,116 @@ final class CameraViewModel {
             return
         }
         hint = nil
+        resetAssessment()
         filter = GuidanceFilter()
         updateGuidance()
+        #if DEBUG
+        if let testImage { assess(testImage.image, source: testImage.observation.imageSize) }
+        #endif
     }
 
     func releaseSubject() {
         tracker.release()
+        resetAssessment()
         if testing {
             tracker.lose()
             tracker.update(raw, time: ProcessInfo.processInfo.systemUptime)
             updateGuidance()
         }
+        #if DEBUG
+        if let testImage { assess(testImage.image, source: testImage.observation.imageSize) }
+        #endif
         showHint("Subject lock released")
+    }
+
+    private func resetAssessment() {
+        evaluationTask?.cancel()
+        evaluationTask = nil
+        evaluationExpiry?.cancel()
+        checking = false
+        discovery = nil
+        verdict = nil
+        choices = []
+        opportunities = OpportunityFilter()
+        verdictFilter = VerdictFilter()
+        guideFilter = GuideFilter()
+        alignment = .lost
+        camera.settings.withLock { $0.nextAssessment = 0 }
+    }
+
+    func select(_ choice: Opportunity) {
+        guard mode == .explore, let selected = FramingTarget(choice, zoom: controls.zoom) else { return }
+        target = selected
+        resetAssessment()
+        alignment = GuideMatch(region: choice.rect, cue: .checking)
+    }
+
+    func endGuide() {
+        target = nil
+        resetAssessment()
+        #if DEBUG
+        if let testImage { assess(testImage.image, source: testImage.observation.imageSize) }
+        #endif
+    }
+
+    private func assess(_ image: CGImage, source: CGSize) {
+        guard mode.analyzes, evaluationTask == nil else { return }
+        let generation = camera.settings.withLock { state in
+            state.nextAssessment = .infinity
+            return state.generation
+        }
+        let started = ProcessInfo.processInfo.systemUptime
+        let primary = tracker.misses == 0 ? tracker.current : nil
+        var subjects = SubjectTracker.candidates(raw)
+        if let primary {
+            if let index = subjects.indices.max(by: {
+                (primary.affinity(to: subjects[$0]) ?? 0) < (primary.affinity(to: subjects[$1]) ?? 0)
+            }), primary.affinity(to: subjects[index]) != nil { subjects.remove(at: index) }
+            subjects.insert(primary, at: 0)
+        }
+        checking = true
+        let mode = mode, target = target, zoom = controls.zoom, limit = budget.crops
+        evaluationTask = Task { [self] in
+            let result = await evaluator.evaluate(image: image, subjects: subjects, source: source,
+                                                  mode: mode, budget: limit, target: target, zoom: zoom)
+            guard !Task.isCancelled else { return }
+            checking = false
+            evaluationTask = nil
+            guard camera.settings.withLock({ $0.generation == generation }) else { return }
+            let duration = ProcessInfo.processInfo.systemUptime - started
+            if target == nil { budget.completed(in: duration) }
+            let delay = target == nil ? budget.interval : 0.45
+            camera.settings.withLock { $0.nextAssessment = started + delay }
+            guard testing || duration < 2.5 else {
+                resetAssessment()
+                camera.settings.withLock { $0.nextAssessment = started + delay }
+                return
+            }
+            switch result {
+            case .discovery(let result):
+                discovery = result
+                if testing {
+                    verdict = result.original
+                    choices = result.choices
+                } else {
+                    verdictFilter.update(result.original)
+                    verdict = verdictFilter.current
+                    opportunities.update(result.choices)
+                    choices = opportunities.choices
+                }
+            case .alignment(let match):
+                guideFilter.update(match)
+                alignment = guideFilter.match
+            case nil: resetAssessment(); return
+            }
+            evaluationExpiry?.cancel()
+            if !testing {
+                evaluationExpiry = Task { [weak self] in
+                    do { try await Task.sleep(for: .seconds(delay * 2 + 0.6)) } catch { return }
+                    self?.resetAssessment()
+                }
+            }
+        }
     }
 
     private func showHint(_ text: String) {
@@ -231,7 +359,8 @@ final class CameraViewModel {
             defer { busy = false }
             do {
                 testImage = try await camera.loadTestImage(url)
-                coaching = true
+                target = nil
+                if mode == .photo { mode = .coach }
             } catch { message = error.localizedDescription }
             #if targetEnvironment(simulator)
             launchingSample = false
@@ -241,6 +370,7 @@ final class CameraViewModel {
     }
 
     func returnToCamera() {
+        target = nil
         testImage = nil
         update(active: active)
     }
@@ -331,6 +461,7 @@ final class CameraViewModel {
             defer { busy = false }
             do {
                 photo = try await camera.capture(flash: flash)
+                target = nil
                 update(active: active)
             } catch { message = error.localizedDescription }
         }
