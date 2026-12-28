@@ -3,6 +3,11 @@ import Vision
 enum AestheticModel {
     static func score(_ image: CGImage) -> AestheticSignal? {
         guard #available(iOS 18, macOS 15, *) else { return nil }
+        #if targetEnvironment(simulator)
+        // CPU-only simulator inference returned the same strongly negative
+        // value on unrelated fixtures. Keep opt-in diagnostics available.
+        guard ProcessInfo.processInfo.arguments.contains("-FramerSimulatorAesthetics") else { return nil }
+        #endif
         let request = VNCalculateImageAestheticsScoresRequest()
         do {
             let stages = try request.supportedComputeStageDevices

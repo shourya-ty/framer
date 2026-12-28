@@ -1,7 +1,7 @@
 import Foundation
 
 enum CameraMode: String, CaseIterable, Sendable {
-    case photo = "Photo", coach = "Coach", explore = "Explore"
+    case photo = "Photo", coach = "Coach", guide = "Guide"
     var analyzes: Bool { self != .photo }
 }
 
@@ -23,12 +23,29 @@ struct PhotoAssessment: Sendable {
     let appeal: Double
     let framingRisk: Double
     let verdict: Verdict
-    let explanation: String
+    private(set) var explanation: String
     let competingRegions: Int
     let saliencyCenter: CGPoint?
     let placement: Placement?
 
-    init(metrics m: SceneMetrics, subjects: [Placement], learned: AestheticSignal?) {
+    let observations: [TechniqueEvidence]
+    let strength: TechniqueEvidence?
+    private(set) var action: String?
+    private(set) var why: String
+
+    init(
+        metrics m: SceneMetrics, subjects: [Placement], learned: AestheticSignal?,
+        evidence: [TechniqueEvidence]? = nil
+    ) {
+        let detected = evidence ?? TechniqueEvidence.observations(m, subjects: subjects)
+        observations = detected.sorted { $0.strength > $1.strength }
+        let leading = observations.first {
+            if $0.technique == .detail {
+                return subjects.isEmpty && m.localContrast > 0.20 && m.fineDetail > 0.27 && m.balance > 0.80
+            }
+            return $0.strength >= 0.60
+        }
+        strength = leading
         metrics = m
         self.learned = learned
         let primary = subjects.first
@@ -38,61 +55,98 @@ struct PhotoAssessment: Sendable {
         let sy = subjects.reduce(0.0) { $0 + $1.center.y * $1.strength }
         saliencyCenter = weight > 0 ? CGPoint(x: sx / weight, y: sy / weight) : nil
         let rivals = subjects.dropFirst().filter {
-            $0.kind == .salient && $0.strength >= (primary?.strength ?? 0) * 0.45 &&
-            $0.box.iou(primary?.box ?? .zero) < 0.1
+            $0.kind == .salient && $0.strength >= (primary?.strength ?? 0) * 0.45
+                && $0.box.iou(primary?.box ?? .zero) < 0.1
         }.count
         competingRegions = rivals
-        let crowding = rivals >= 2 && m.backgroundEdges > 0.115 && m.borderEnergy > 0.29 &&
-            m.repetition < 0.60 && m.symmetry < 0.62
-        // Objectness may pick one petal or patch of texture at the edge of
-        // an intentional close-up. Require stronger evidence before correcting it.
-        let cramped = primary?.nearBoundary == true &&
-            (primary?.kind == .face || ((learned?.overall ?? 0) < 0.50 && (primary?.box.area ?? 0) < 0.55))
+        let relationship = detected.contains {
+            [.pattern, .symmetry, .contrast, .color, .lines, .enclosure].contains($0.technique) && $0.strength > 0.69
+        }
+        let crowding = rivals >= 2 && m.backgroundEdges > 0.115 && m.borderEnergy > 0.29 && !relationship
+        let cramped =
+            primary.map {
+                $0.nearBoundary
+                    && ($0.kind == .face || crowding
+                        || (!relationship && m.subjectContrast > 0.14 && m.subjectEnergy > 1.4 * m.backgroundEdges
+                            && (learned?.overall ?? 0) < 0.5 && (0.045..<0.30).contains($0.box.area)))
+            } ?? false
         framingRisk = max(cramped ? 0.75 : 0, crowding ? 0.8 : 0)
-        let placed = primary.map { $0.centered || $0.distance <= 0.065 } ?? false
-        let pattern = m.repetition > 0.72 && m.localContrast > 0.05
-        let mirror = m.symmetry > 0.72 && m.balance > 0.76
-        let quiet = m.quietArea > 0.64 && primary != nil && !cramped
         let balanced = m.balance > 0.80 && m.contrast > 0.07
-        let composition = placed || pattern || mirror || quiet
-        // Utility remains diagnostic only. Negative model values never veto
-        // intentional styles, nor do darkness and low detail imply failure.
         let positive = min(1, max(0, learned?.overall ?? 0) / 0.55)
-        let support = (composition ? 0.36 : 0) + (balanced ? 0.18 : 0)
-        appeal = min(1, support + 0.46 * positive)
-        if !m.hasStructure && primary == nil {
+        // One well-supported interpretation can stand on its own. Further
+        // techniques neither accumulate points nor incur missing-rule costs.
+        appeal = min(1, 0.36 * (leading?.strength ?? 0) + (balanced ? 0.18 : 0) + 0.46 * positive)
+        let compellingStructure = detected.contains {
+            [.pattern, .minimal, .symmetry, .enclosure, .contrast, .color, .light].contains($0.technique)
+                && $0.strength >= 0.76
+        }
+        let strong =
+            m.hasStructure
+            && (appeal >= 0.60 || (balanced && compellingStructure && (learned?.overall ?? 0) >= -0.20)
+                || (positive > 0.92 && balanced))
+        let faceInShade = primary?.kind == .face && (primary?.box.area ?? 0) > 0.018
+            && (m.subjectBrightness ?? 1) < 0.24 && m.brightness > 0.46 && m.subjectContrast > 0.28
+        let lostOutline = primary?.kind == .face && m.subjectContrast < 0.055
+            && m.backgroundEdges > 0.15 && m.backgroundEdges > m.subjectEnergy * 1.55
+        let improvement: String?
+        if !m.hasStructure {
             verdict = .uncertain
-            explanation = ""
-        } else if !cramped && !crowding && m.hasStructure &&
-                    (appeal >= 0.60 || (composition && balanced && (mirror || pattern || quiet)) ||
-                     (positive > 0.92 && balanced)) {
-            verdict = .strong
-            if pattern { explanation = "Repeating edges give the frame rhythm." }
-            else if mirror { explanation = "The mirrored tones feel balanced." }
-            else if quiet { explanation = "Open space sets the subject apart." }
-            else if placed { explanation = primary?.centered == true ? "The subject holds the center." : "The subject sits on a third." }
-            else if subjects.filter({ $0.kind == .face }).count >= 2 {
-                explanation = "The faces share a balanced frame."
-            } else if m.contrast > 0.23 {
-                explanation = "Light and dark give the frame contrast."
-            } else if m.quietArea > 0.55 {
-                explanation = "Quiet areas offset the detail."
-            } else { explanation = "Visual weight is balanced. Ready to capture." }
+            improvement = nil
         } else if cramped || crowding {
             verdict = cramped && crowding ? .improve : .promising
-            explanation = cramped ? "Leave more room at the subject’s edge." : "Try isolating one of the competing regions."
-        } else if composition || balanced || positive > 0.4 || primary != nil {
+            improvement =
+                cramped
+                ? "Leave a little room at the subject’s edge." : "Try a simpler background to separate the subject."
+        } else if !strong && (faceInShade || lostOutline) {
             verdict = .promising
-            if pattern { explanation = "Try filling the frame with the repeating edges." }
-            else if mirror { explanation = "Keep the mirrored tones in balance." }
-            else if placed { explanation = primary?.centered == true ? "The subject holds the center." : "The subject sits on a third." }
-            else if quiet { explanation = "Open space separates the subject." }
-            else if balanced { explanation = "Detail is spread across the frame." }
-            else { explanation = "" }
+            improvement = faceInShade ? "Try more light on the face." : "Find a quieter backdrop for the face."
         } else {
-            verdict = .uncertain
-            explanation = ""
+            verdict =
+                strong
+                ? .strong : (leading != nil || balanced || positive > 0.4 || primary != nil ? .promising : .uncertain)
+            improvement = nil
         }
+        action = improvement
+        if verdict == .uncertain {
+            explanation = ""
+            why = ""
+        } else if let improvement {
+            explanation = improvement
+            if cramped {
+                why = "The subject meets the edge. A little space would keep its outline from merging with the border."
+            } else if crowding {
+                why = "Several areas compete for attention. A calmer background would help the subject stand out."
+            } else if faceInShade {
+                why = "The face is much darker than the scene around it. More light could bring out the expression."
+            } else {
+                why = "The background has more detail than the face and a similar brightness. A quieter area behind the face can help it stand out."
+            }
+        } else if let leading {
+            explanation = leading.reason
+            why = leading.technique.why
+        } else if balanced {
+            explanation =
+                m.contrast > 0.23 ? "Light and dark balance across the frame." : "Detail is spread across the frame."
+            why = Technique.original.why
+        } else {
+            explanation = ""
+            why = ""
+        }
+    }
+
+    // Compare a single conservative trim against the current pixels. The
+    // subject and every measured relationship must still fit comfortably.
+    mutating func considerTrim(_ rect: CGRect, edge: String, alternative: SceneMetrics) {
+        guard verdict == .promising, action == nil, strength == nil, metrics.borderEnergy > 0.36,
+            alternative.balance > metrics.balance + 0.10,
+            alternative.borderEnergy < metrics.borderEnergy - 0.09,
+            alternative.contrast > 0.85 * metrics.contrast,
+            alternative.localContrast > 0.72 * metrics.localContrast,
+            observations.allSatisfy({ $0.technique == .detail || $0.regions.allSatisfy(rect.contains) })
+        else { return }
+        explanation = "Try trimming the busy " + edge + " edge."
+        action = explanation
+        why = "A slightly tighter view keeps the main detail and leaves fewer distractions along the border."
     }
 }
 
@@ -100,16 +154,26 @@ struct VerdictFilter {
     private(set) var current: PhotoAssessment?
     private var pending: Verdict?
     private var previousReason = ""
+    private var disagreements = 0
     private var streak = 0
 
     mutating func update(_ next: PhotoAssessment) {
         if next.verdict == .uncertain { self = VerdictFilter(); return }
-        if pending == next.verdict { streak += 1 }
-        else { pending = next.verdict; streak = 1 }
-        let required = current?.verdict == .strong ? 3 : 2
-        if next.verdict == current?.verdict {
-            if next.explanation == previousReason { current = next }
-        } else if streak >= required { current = next }
+        if pending == next.verdict && next.explanation == previousReason {
+            streak += 1
+        } else {
+            pending = next.verdict
+            streak = 1
+        }
+        let unchanged = current?.verdict == next.verdict && current?.explanation == next.explanation
+        let required = current?.verdict == .strong && next.verdict != .strong ? 3 : 2
+        if unchanged || streak >= required {
+            current = next
+            disagreements = 0
+        } else {
+            disagreements += 1
+            if disagreements >= 3 { current = nil }
+        }
         previousReason = next.explanation
     }
 }

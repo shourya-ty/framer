@@ -129,11 +129,11 @@ struct SceneSignature: Sendable {
         samples = cells
     }
 
-    func differs(from previous: SceneSignature) -> Bool {
+    func differs(from previous: SceneSignature, motion: Bool = false) -> Bool {
         guard samples.count == previous.samples.count, !samples.isEmpty else { return true }
         let delta = zip(samples, previous.samples).map(-)
         let shift = delta.reduce(0, +) / Double(delta.count)
         let structure = delta.reduce(0) { $0 + abs($1 - shift) } / Double(delta.count)
-        return structure > 46 || abs(shift) > 85
+        return structure > (motion ? 23 : 46) || abs(shift) > (motion ? 44 : 85)
     }
 }

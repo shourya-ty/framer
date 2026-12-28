@@ -16,6 +16,9 @@ struct SceneMetrics: Sendable {
     var balance = 0.0, leftRight = 0.0, topBottom = 0.0, repetition = 0.0
     var quietArea = 0.0, borderEnergy = 0.0, backgroundEdges = 0.0
     var centroid = CGPoint(x: 0.5, y: 0.5)
+    var interruption: CGRect?
+    var subjectBrightness: Double?
+    var subjectContrast = 0.0, subjectEnergy = 0.0, clearSurround = 0.0
     var symmetry: Double { max(leftRight, topBottom) }
     var hasStructure: Bool { contrast > 0.045 && localContrast > 0.009 }
 }
@@ -26,18 +29,30 @@ struct LumaGrid: Sendable {
     static let side = 64
     let values: [Double]
 
+    let colors: [SIMD3<Double>]
+
     init?(_ image: CGImage) {
         let n = Self.side
-        guard let ctx = CGContext(data: nil, width: n, height: n, bitsPerComponent: 8, bytesPerRow: n,
-                                  space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0) else { return nil }
+        guard let ctx = CGContext(data: nil, width: n, height: n, bitsPerComponent: 8, bytesPerRow: n * 4,
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
         ctx.interpolationQuality = .high
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: n, height: n))
         guard let p = ctx.data?.assumingMemoryBound(to: UInt8.self) else { return nil }
-        values = (0..<(n * n)).map { Double(p[$0]) / 255 }
+        self.init(rgb: { x, y in
+            let i = (y * n + x) * 4
+            return SIMD3(Double(p[i]), Double(p[i+1]), Double(p[i+2])) / 255
+        })
+    }
+
+    init(rgb: (Int, Int) -> SIMD3<Double>) {
+        colors = (0..<(Self.side * Self.side)).map { rgb($0 % Self.side, $0 / Self.side) }
+        values = colors.map { 0.2126 * $0.x + 0.7152 * $0.y + 0.0722 * $0.z }
     }
 
     init(sample: (Int, Int) -> Double) {
         values = (0..<(Self.side * Self.side)).map { sample($0 % Self.side, $0 / Self.side) }
+        colors = []
     }
 
     func patch(_ rect: CGRect, side: Int) -> [Double] {
@@ -89,6 +104,8 @@ struct LumaGrid: Sendable {
         var energy = 0.0, sx = 0.0, sy = 0.0, backgroundCount = 0.0
         var columns = Array(repeating: 0.0, count: n)
         var rows = columns
+        var interior = 0.0, exterior = 0.0, quietOutside = 0.0
+        var mirrorX = 0.0, mirrorY = 0.0
         for y in 0..<n {
             for x in 0..<n {
                 let i = y * n + x
@@ -100,6 +117,8 @@ struct LumaGrid: Sendable {
                 m.topBottom += abs(v - data[(n - 1 - y) * n + x])
                 let dx = x == 0 ? 0 : abs(v - data[i - 1])
                 let dy = y == 0 ? 0 : abs(v - data[i - n])
+                if x > 0 { mirrorX += abs((v - data[i-1]) + (data[y*n+n-x] - data[y*n+n-x-1])) }
+                if y > 0 { mirrorY += abs((v - data[i-n]) + (data[(n-y)*n+x] - data[(n-y-1)*n+x])) }
                 columns[x] += dx
                 rows[y] += dy
                 let edge = dx + dy
@@ -112,6 +131,11 @@ struct LumaGrid: Sendable {
                 if subject?.contains(CGPoint(x: px, y: py)) != true {
                     backgroundCount += 1
                     m.backgroundEdges += edge
+                    exterior += v
+                    if edge < 0.045 { quietOutside += 1 }
+                } else {
+                    interior += v
+                    m.subjectEnergy += edge
                 }
                 sx += px * edge
                 sy += py * edge
@@ -127,30 +151,70 @@ struct LumaGrid: Sendable {
         m.verticalEdges = columns.reduce(0, +) / max(energy, 0.0001)
         m.borderEnergy /= max(energy, 0.0001)
         m.backgroundEdges /= max(backgroundCount, 1)
+        if backgroundCount < count {
+            m.subjectBrightness = interior / (count - backgroundCount)
+            m.subjectContrast = abs(interior / (count - backgroundCount) - exterior / max(1, backgroundCount))
+            m.subjectEnergy /= count - backgroundCount
+            m.clearSurround = quietOutside / max(1, backgroundCount)
+        }
         m.quietArea /= count
         if energy > 0 { m.centroid = CGPoint(x: sx / energy, y: sy / energy) }
         m.balance = max(0, 1 - 2 * hypot(m.centroid.x - 0.5, m.centroid.y - 0.5))
         let norm = count * max(0.04, m.contrast)
-        m.leftRight = m.verticalEdges > 0.19 ? max(0, 1 - m.leftRight / norm) : 0
-        m.topBottom = m.horizontalEdges > 0.19 ? max(0, 1 - m.topBottom / norm) : 0
-        m.repetition = max(periodicity(columns), periodicity(rows))
+        func reflection(_ difference: Double, _ edges: Double, _ fraction: Double) -> Double {
+            guard fraction > 0.19, energy * fraction > 8, m.contrast > 0.055 else { return 0 }
+            let agreement = 1 - edges / (2 * energy * fraction)
+            guard agreement >= 0.62 else { return 0 }
+            return max(0, 0.60 * (1 - difference / norm) + 0.40 * agreement)
+        }
+        m.leftRight = reflection(m.leftRight, mirrorX, m.verticalEdges)
+        m.topBottom = reflection(m.topBottom, mirrorY, m.horizontalEdges)
+        if m.localContrast > 0.035 {
+            let x = Self.rhythm(columns)
+            let y = Self.rhythm(rows)
+            let best = x.score >= y.score ? x : y
+            m.repetition = best.score
+            if let gap = best.gap {
+                let t = Double(gap) / Double(n)
+                m.interruption = x.score >= y.score ? CGRect(x: t, y: 0, width: 1.0/32, height: 1)
+                                                    : CGRect(x: 0, y: t, width: 1, height: 1.0/32)
+            }
+        }
         return m
     }
 
-    // Require several peaks plus modulation around the mean. A constant
-    // gradient or one isolated edge isn't evidence of repeating structure.
-    private func periodicity(_ profile: [Double]) -> Double {
+    // Find a run of regularly spaced, prominent edges. Allow one missing beat
+    // only with evidence on both sides. Reject isolated pairs and flat profiles.
+    static func rhythm(_ profile: [Double]) -> (score: Double, gap: Int?) {
         let mean = profile.reduce(0, +) / Double(profile.count)
-        guard mean > 0.3, profile.filter({ $0 > 1.45 * mean }).count >= 3 else { return 0 }
-        let a = profile.map { $0 - mean }
-        var best = 0.0
-        for lag in 3...8 {
+        guard mean > 0.22 else { return (0, nil) }
+        let peaks = (1..<(profile.count-1)).filter {
+            profile[$0] > 1.35 * mean && profile[$0] > profile[$0-1] && profile[$0] >= profile[$0+1]
+        }
+        guard peaks.count >= 4 else { return (0, nil) }
+        var best = (0.0, Int?.none)
+        for lag in 3...min(10, profile.count / 4) {
             var dot = 0.0, energy = 0.0
-            for i in lag..<a.count {
-                dot += a[i] * a[i - lag]
-                energy += a[i] * a[i] + a[i - lag] * a[i - lag]
+            for i in lag..<profile.count {
+                let a = profile[i] - mean, b = profile[i-lag] - mean
+                dot += a * b
+                energy += a*a + b*b
             }
-            best = max(best, 2 * dot / max(0.001, energy))
+            let correlation = 2 * dot / max(0.001, energy)
+            guard correlation > 0.42 else { continue }
+            for start in peaks {
+                var last = start, hits = 1, gap: Int?
+                for p in peaks where p > last {
+                    let delta = p - last
+                    if delta == 2 * lag && hits >= 2 && gap == nil { gap = last + lag }
+                    else if abs(delta - lag) > (lag >= 5 ? 1 : 0) { continue }
+                    last = p
+                    hits += 1
+                }
+                guard hits >= 4, last - start >= profile.count / 2 else { continue }
+                let score = 0.62 * correlation + 0.38 * Double(hits) / Double(peaks.count)
+                if score > best.0 { best = (score, gap.flatMap { last - $0 >= 2 * lag ? $0 : nil }) }
+            }
         }
         return best
     }

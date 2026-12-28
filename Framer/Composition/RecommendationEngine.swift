@@ -120,3 +120,16 @@ struct GuidanceFilter {
         disagreements = 0
     }
 }
+
+extension RecommendationEngine {
+    // Raw placement prompts remain available to diagnostics and the Stage 3
+    // comparison. Coach only interrupts a verdict for a corroborated correction.
+    func coaching(_ value: PhotoAssessment, stableAngle: Double?) -> String? {
+        guard value.verdict != .strong, value.verdict != .uncertain else { return nil }
+        if let action = value.action { return action }
+        guard let angle = stableAngle, (4...13).contains(abs(angle)), value.strength == nil,
+              value.metrics.horizontalEdges > 0.62, value.metrics.localContrast > 0.035 else { return nil }
+        let direction = angle > 0 ? "clockwise" : "counterclockwise"
+        return "Roll \(direction) a little to level the horizontal edges."
+    }
+}

@@ -82,6 +82,7 @@ struct DiagnosticsView: View {
                 }
                 Text(scene.horizon.map { String(format: "Roll %+.1f°  conf %.2f", $0.clockwiseDegrees, $0.confidence) } ?? "Horizon —")
                 if let result = model.discovery {
+                    if model.mode == .guide { Text("Guide \(String(describing: model.guide.phase)) · \(result.choices.count) ideas") }
                     let value = result.original
                     let m = value.metrics
                     Text(value.learned.map { String(format: "Apple %+.2f", $0.overall) + ($0.utility ? " utility" : "") } ?? "Rules only")
@@ -92,6 +93,12 @@ struct DiagnosticsView: View {
                     Text(String(format: "Rhythm %.2f · edge %.2f", m.repetition, m.borderEnergy))
                     Text(String(format: "Balance %.2f · mirror %.2f", m.balance, m.symmetry))
                     Text(String(format: "%.0f ms · %d crops · %d scores", result.elapsed * 1000, result.evaluated, result.requests))
+                    Text(String(format: "%.1f ms features · %d windows", result.trace.featureMS, result.trace.windows))
+                    ForEach(Array(value.observations.prefix(3).enumerated()), id: \.offset) { _, feature in
+                        Text(String(format: "%@ evidence %.2f fit %.2f", feature.technique.rawValue, feature.evidence, feature.fit))
+                    }
+                    if let checked = result.trace.shortlist.first { Text("Crop " + checked) }
+                    if let rejected = result.trace.rejected.last { Text("Rejected " + rejected) }
                     if !model.testing { Text(String(format: "Interval %.1fs", model.budget.interval)) }
                 }
                 if !scene.failures.isEmpty { Text("Unavailable: " + scene.failures.joined(separator: ", ")) }

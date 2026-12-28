@@ -132,7 +132,7 @@ final class DiscoveryTests: XCTestCase {
         XCTAssertEqual(budget.crops, 4)
         XCTAssertFalse(CameraMode.photo.analyzes)
         XCTAssertTrue(CameraMode.coach.analyzes)
-        XCTAssertTrue(CameraMode.explore.analyzes)
+        XCTAssertTrue(CameraMode.guide.analyzes)
     }
 
     func testMeasurableInstructions() {
@@ -226,7 +226,7 @@ final class DiscoveryTests: XCTestCase {
     func testModeTransitionsAndFallback() async throws {
         let worker = PhotoEvaluator()
         let image = try TestScene.draw()
-        for mode in [CameraMode.coach, .explore, .photo] {
+        for mode in [CameraMode.coach, .guide, .photo] {
             let result = await worker.evaluate(image: image, subjects: [], source: source,
                                                mode: mode, budget: 2, target: nil, zoom: 1)
             if mode == .photo { XCTAssertNil(result); continue }
@@ -244,7 +244,7 @@ final class DiscoveryTests: XCTestCase {
         let model = CameraViewModel()
         let item = try opportunity(CGRect(x: 0.2, y: 0.2, width: 0.6, height: 0.6), gain: 0.15)
         XCTAssertEqual(model.mode, .coach)
-        model.mode = .explore
+        model.mode = .guide
         model.select(item)
         XCTAssertEqual(model.target?.item.id, item.id)
         XCTAssertEqual(model.alignment.region, item.rect)
@@ -256,7 +256,7 @@ final class DiscoveryTests: XCTestCase {
         XCTAssertNil(model.target)
         XCTAssertNil(model.verdict)
         XCTAssertTrue(model.choices.isEmpty)
-        model.mode = .explore
+        model.mode = .guide
         XCTAssertNil(model.target)
     }
     #endif

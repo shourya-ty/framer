@@ -7,6 +7,9 @@ struct CameraView: View {
     @State private var model = CameraViewModel()
     @State private var focusPoint: CGPoint?
     @State private var importing = false
+    #if DEBUG
+    @State private var comparing = false
+    #endif
     @State private var exposureOpen = false
     @State private var showRecent = false
     @State private var focusID = 0
@@ -59,6 +62,11 @@ struct CameraView: View {
             .preferredColorScheme(.dark)
         }
         #if DEBUG
+        .sheet(isPresented: $comparing) {
+            if let sample = model.testImage, let result = model.discovery {
+                StillComparisonView(image: sample.image, result: result, shot: model.target?.item, angle: model.level)
+            }
+        }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.image]) { result in
             do { model.loadImage(try result.get()) }
             catch { model.message = error.localizedDescription }
@@ -67,7 +75,8 @@ struct CameraView: View {
         .task {
             guard !model.testing else { return }
             let args = ProcessInfo.processInfo.arguments
-            if args.contains("-FramerExplore") { model.mode = .explore }
+            if args.contains("-FramerGuide") { model.mode = .guide }
+            if args.contains("-FramerDiagnostics") { model.diagnostics = true }
             let fixture = URL.documentsDirectory.appendingPathComponent("FramerTest.jpg")
             model.loadImage(args.contains("-FramerFixture") ? fixture : nil)
         }
@@ -106,6 +115,9 @@ struct CameraView: View {
                 Button("Open test image…", systemImage: "photo") { importing = true }
                 Button("Sample scene", systemImage: "sailboat") { model.loadImage(nil) }
                 if model.testing {
+                    if model.mode == .guide && model.discovery != nil {
+                        Button("Compare frames…", systemImage: "rectangle.split.2x1") { comparing = true }
+                    }
                     Button("Return to camera", systemImage: "camera", action: model.returnToCamera)
                 }
                 #endif
@@ -116,7 +128,7 @@ struct CameraView: View {
         .tint(.white)
         .padding(.horizontal, 12)
         .overlay {
-            if let level = model.level {
+            if model.diagnostics, let level = model.level {
                 Label(String(format: "%.1f°", abs(level)), systemImage: abs(level) <= 1
                       ? "equal" : level > 0 ? "arrow.clockwise" : "arrow.counterclockwise")
                     .font(.caption.monospacedDigit().bold())
@@ -225,8 +237,8 @@ struct CameraView: View {
     private var overlays: some View {
         ZStack(alignment: .topTrailing) {
             Color.clear
-            if model.grid { ThirdsGrid().allowsHitTesting(false) }
-            if model.mode == .explore { ExploreOverlay(model: model) }
+            if model.grid && model.target == nil { ThirdsGrid().allowsHitTesting(false) }
+            if model.mode == .guide { GuideOverlay(model: model) }
             if model.coaching || model.diagnostics { CompositionOverlay(model: model) }
             ViewfinderGestures(model: model) { point in
                 focusPoint = point
@@ -271,7 +283,7 @@ struct CameraView: View {
             else if let hint = model.hint { Text(hint) }
             else if model.countdown != nil { Text("Tap shutter to cancel") }
             else if model.analysisFailed { Text("Analysis unavailable") }
-            else if model.mode == .explore { ExplorePanel(model: model) }
+            else if model.mode == .guide { GuidePanel(model: model) }
             else if model.coaching { CoachVerdict(model: model) }
             else { Color.clear.frame(height: 1) }
         }
@@ -279,7 +291,7 @@ struct CameraView: View {
         .font(.subheadline.weight(.medium))
         .multilineTextAlignment(.center)
         .padding(.horizontal, 12)
-        .frame(height: model.mode == .explore ? 84 : 52)
+        .frame(height: model.mode == .guide ? 68 : 52)
     }
 
     private var controls: some View {
@@ -329,7 +341,7 @@ struct CameraView: View {
             model.shutter()
         } label: {
             ZStack {
-                Circle().stroke(.white, lineWidth: 3)
+                Circle().stroke(model.ready ? Color.signal : .white, lineWidth: 3)
                 if model.busy { ProgressView() }
                 else if model.countdown != nil {
                     RoundedRectangle(cornerRadius: 6).fill(Color.signal).frame(width: 26, height: 26)

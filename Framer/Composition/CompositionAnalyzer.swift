@@ -48,3 +48,13 @@ struct CompositionAnalyzer {
         return Composition(subjects: subjects, horizon: scene.horizon)
     }
 }
+
+extension Placement {
+    var nearestGolden: CGPoint {
+        let division = (3 - sqrt(5.0)) / 2
+        return CGPoint(x: center.x <= 0.5 ? division : 1 - division,
+                       y: center.y <= 0.5 ? division : 1 - division)
+    }
+
+    var goldenDistance: Double { hypot(center.x - nearestGolden.x, center.y - nearestGolden.y) }
+}
