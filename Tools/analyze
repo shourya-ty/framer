@@ -2,6 +2,17 @@
 set -eu
 root="$(cd "$(dirname "$0")/.." && pwd)"
 mkdir -p "$root/.build"
+if [ "${1:-}" = "--compare" ]; then
+  shift
+  run="$(mktemp -d "$root/.build/stage3.XXXXXXXX")"
+  git -C "$root" archive --format=tar c5f7383d7a852b740633b579eebf514629f5d92d Framer/Models Framer/Composition Framer/Vision -o "$run/source.tar"
+  tar -xf "$run/source.tar" -C "$run"
+  xcrun swiftc -swift-version 6 -D DEBUG -module-cache-path "$root/.build/mac-cache" \
+    "$run"/Framer/Models/*.swift "$run"/Framer/Composition/*.swift "$run"/Framer/Vision/*.swift \
+    "$root"/Framer/Vision/StageComparison.swift "$root"/Tools/Baseline.swift -o "$run/baseline"
+  "$run/baseline" "$run" "$@"
+  set -- --compare "$run" "$@"
+fi
 xcrun swiftc -swift-version 6 -D DEBUG -module-cache-path "$root/.build/mac-cache" \
   "$root"/Framer/Models/*.swift "$root"/Framer/Composition/*.swift \
   "$root"/Framer/Vision/*.swift "$root"/Tools/Analyze.swift -o "$root/.build/analyze"
