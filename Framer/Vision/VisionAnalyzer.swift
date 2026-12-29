@@ -1,10 +1,10 @@
 import Vision
 
 struct VisionAnalyzer {
-    func analyze(_ pixels: CVPixelBuffer, viewport: CGSize) throws -> SceneObservation {
-        // Rear camera, 0° video connection, phone held upright.
-        let upright = CGSize(width: CVPixelBufferGetHeight(pixels), height: CVPixelBufferGetWidth(pixels))
-        let handler = VNImageRequestHandler(cvPixelBuffer: pixels, orientation: .right)
+    func analyze(_ pixels: CVPixelBuffer, viewport: CGSize,
+                 geometry: CameraGeometry = CameraGeometry()) throws -> SceneObservation {
+        let upright = geometry.upright(CGSize(width: CVPixelBufferGetWidth(pixels), height: CVPixelBufferGetHeight(pixels)))
+        let handler = VNImageRequestHandler(cvPixelBuffer: pixels, orientation: geometry.exif)
         return try perform(handler, upright: upright, viewport: viewport)
     }
 

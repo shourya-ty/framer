@@ -21,11 +21,13 @@ struct FrameSampler {
 
 struct AnalysisSettings: Sendable, Equatable {
     var viewport = CGSize.zero
+    var geometry = CameraGeometry()
     var enabled = false
     var generation = 0
     var nextAssessment = 0.0
 
-    mutating func invalidate(viewport: CGSize, enabled: Bool) {
+    mutating func invalidate(viewport: CGSize, enabled: Bool, geometry: CameraGeometry? = nil) {
+        if let geometry { self.geometry = geometry }
         generation += 1
         nextAssessment = 0
         self.viewport = viewport
@@ -51,7 +53,7 @@ struct AnalysisResult: Sendable {
 final class FrameProcessor: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     private let settings: OSAllocatedUnfairLock<AnalysisSettings>
     private let results: AsyncStream<AnalysisResult>.Continuation
-    private let renderer = CIContext(options: [.cacheIntermediates: false])
+    private lazy var renderer = CIContext(options: [.cacheIntermediates: false])
     private var lastSnapshot = -Double.infinity
     private var sampler: FrameSampler
     private var generation = -1
@@ -70,8 +72,16 @@ final class FrameProcessor: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         guard config.enabled, sampler.accepts(CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds),
               let pixels = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         autoreleasepool {
-            let signature = SceneSignature(pixels)
-            let scene = try? VisionAnalyzer().analyze(pixels, viewport: config.viewport)
+            let sensor = CGSize(width: CVPixelBufferGetWidth(pixels), height: CVPixelBufferGetHeight(pixels))
+            let upright = config.geometry.upright(sensor)
+            guard let converter = CoordinateConverter(upright: upright, viewport: config.viewport) else { return }
+            let visible = converter.visible
+            // Centered crops are mirror-invariant. Swap their axes for a
+            // quarter-turn so movement outside the chosen frame is ignored.
+            let sensorCrop = config.geometry.degrees % 180 == 0 ? visible :
+                CGRect(x: visible.minY, y: visible.minX, width: visible.height, height: visible.width)
+            let signature = SceneSignature(pixels, crop: sensorCrop)
+            let scene = try? VisionAnalyzer().analyze(pixels, viewport: config.viewport, geometry: config.geometry)
             let now = ProcessInfo.processInfo.systemUptime
             if config.generation != generation {
                 completions.removeAll()
@@ -83,17 +93,17 @@ final class FrameProcessor: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
             let duration = now - (completions.first ?? now)
             let rate = duration > 0 && completions.count > 1 ? Double(completions.count - 1) / duration : nil
             var snapshot: CGImage?
-            if now >= config.nextAssessment, now - lastSnapshot >= 0.35, let scene,
-               let converter = CoordinateConverter(upright: scene.imageSize, viewport: config.viewport) {
+            if now >= config.nextAssessment, now - lastSnapshot >= 0.35, let scene {
                 lastSnapshot = now
                 // Render eagerly before returning the camera buffer. Core Image
                 // and the converter's visible rect both use bottom-left origins.
-                let upright = CIImage(cvPixelBuffer: pixels).oriented(.right)
+                let upright = CIImage(cvPixelBuffer: pixels).oriented(config.geometry.exif)
                 let crop = converter.visible.pixels(in: scene.imageSize)
                 let factor = min(1, 640 / max(crop.width, crop.height))
                 let scaled = upright.cropped(to: crop).transformed(by: CGAffineTransform(
                     translationX: -crop.minX, y: -crop.minY)).transformed(by: CGAffineTransform(scaleX: factor, y: factor))
-                snapshot = renderer.createCGImage(scaled, from: scaled.extent.integral, format: .RGBA8,
+                let output = CGRect(x: 0, y: 0, width: (crop.width * factor).rounded(), height: (crop.height * factor).rounded())
+                snapshot = renderer.createCGImage(scaled, from: output, format: .RGBA8,
                                                   colorSpace: CGColorSpaceCreateDeviceRGB(), deferred: false)
             }
             results.yield(AnalysisResult(generation: generation, observation: scene, frequency: rate,
@@ -109,7 +119,8 @@ struct SceneSignature: Sendable {
 
     init(samples: [Double]) { self.samples = samples }
 
-    init?(_ buffer: CVPixelBuffer) {
+    init?(_ buffer: CVPixelBuffer, crop: CGRect = .frame) {
+        guard CGRect.frame.contains(crop), !crop.isEmpty else { return nil }
         guard [kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange]
             .contains(CVPixelBufferGetPixelFormatType(buffer)),
               CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return nil }
@@ -118,11 +129,12 @@ struct SceneSignature: Sendable {
         let width = CVPixelBufferGetWidthOfPlane(buffer, 0)
         let height = CVPixelBufferGetHeightOfPlane(buffer, 0)
         let stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0)
+        let rect = crop.pixels(in: CGSize(width: width, height: height))
         var cells: [Double] = []
         for row in 0..<8 {
-            let y = (2 * row + 1) * height / 16
+            let y = min(height - 1, Int(rect.minY + CGFloat(2 * row + 1) * rect.height / 16))
             for col in 0..<8 {
-                let x = (2 * col + 1) * width / 16
+                let x = min(width - 1, Int(rect.minX + CGFloat(2 * col + 1) * rect.width / 16))
                 cells.append(Double(bytes[y * stride + x]))
             }
         }

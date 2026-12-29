@@ -114,6 +114,13 @@ struct GuideSession {
         if target != nil { phase = .lost }
     }
 
+    mutating func recheckSettings() {
+        invalidate()
+        guard target != nil else { return }
+        phase = .refining
+        alignment = GuideMatch(region: nil, cue: .checking)
+    }
+
     #if DEBUG
     mutating func restoreStill() {
         guard let target else { return }

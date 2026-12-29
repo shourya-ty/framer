@@ -64,6 +64,7 @@ struct Discovery: Sendable {
     let requests: Int
     let evaluated: Int
     var trace = SearchTrace()
+    var captureEvidence: CaptureEvidence?
 }
 
 struct SearchTrace: Sendable {
@@ -395,10 +396,10 @@ struct CandidateSearch {
 
     func discover(
         image: CGImage, subjects: [Placement], source: CGSize, explore: Bool,
-        budget: Int, optics: GuideOptics? = nil, score: (CGImage) -> AestheticSignal?
+        budget: Int, optics: GuideOptics? = nil, inputGrid: LumaGrid? = nil, score: (CGImage) -> AestheticSignal?
     ) -> Discovery? {
         let start = ProcessInfo.processInfo.systemUptime
-        guard let grid = LumaGrid(image) else { return nil }
+        guard let grid = inputGrid ?? LumaGrid(image) else { return nil }
         var trace = SearchTrace()
         guard !Task.isCancelled else { return nil }
         // Avoid structural searches and model inference on empty views.

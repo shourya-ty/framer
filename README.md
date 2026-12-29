@@ -1,26 +1,61 @@
 # Framer
 
-Framer is an iPhone camera. **Guide** finds one shot in the scene and helps you line it up. **Coach** gives feedback on a picture you are already composing. **Photo** leaves the camera entirely to you. Everything runs on the device. See the [Stage 4 implementation and evaluation](docs/IMPLEMENTATION_GUIDE.md#stage-4--guided-photography).
+Framer is an iPhone camera. **Guide** finds one shot in the scene and helps you line it up. **Coach** gives feedback on a picture you are already composing. **Photo** leaves the camera entirely to you. Choose whether to save immediately or open **Review** for suggestions and editing. Camera and editing analysis run on the device.
 
 ## Run
 
-1. Open `Framer.xcodeproj` in Xcode with Swift 6 and an iOS SDK. Select **Framer**. The deployment target is iOS 17. The project uses Xcode 16-style synchronized folders.
+1. Open `Framer.xcodeproj` in Xcode with Swift 6 and the iOS 27 SDK or later. Select **Framer**. The deployment target is iOS 17. The project uses Xcode 16-style synchronized folders.
 2. On a configured iPhone, select the phone and press **⌘R**. Keep your existing signing settings. For a fresh checkout without signing, choose your team and a unique bundle identifier under **Signing & Capabilities**.
-3. Allow camera access, hold the phone upright and take a photo. **Retake** discards the shot. **Save** requests add-only Photos access and writes the original file.
+3. Allow camera access and take a photo in portrait or either landscape direction. **Retake** discards the unsaved shot. **Save Original** requests add-only Photos access and writes the original file immediately, even while Review is checking the picture.
 
 ## Using the camera
+
+### Set up the camera
+
+Open **… → Camera settings**. Choose a starting mode, capture behavior and frame. The defaults are Coach, Review and 4:3. Grid, level, light and focus suggestions, haptics and front-camera mirroring also persist on this iPhone. **Reset Preferences** returns to the defaults. Switching modes while shooting leaves the next launch preference alone. Zoom, exposure, focus and timer choices are temporary.
+
+- Tap the ratio at the edge of the viewfinder for **4:3**, **3:2**, **16:9** or **1:1**. The long side follows the interface. Black space outside the viewfinder is excluded from the intended picture. A frame never cuts pixels out of the original camera file.
+- Turn the phone with iOS rotation lock off. Landscape moves the shutter to the side and places editing controls beside the photograph. With rotation lock on, the camera follows the locked interface. Turning, switching cameras or changing the frame releases the subject lock and restarts live Guide search.
+- Use the camera flip button when available. **Mirror front camera** defaults to on for both the selfie preview and the photo. Try the timer for a group. Focus, metering, flash and zoom depend on the active camera. Face boxes help with placement, margins and lighting. Framer performs no identity recognition or beauty processing.
+- The optional level uses motion while the viewfinder is open. The center line turns green near level and disappears when the phone is nearly flat or too tilted. It works in Photo with Vision off.
+- On iOS 17.2 or later, release a supported volume or Camera Control shutter button while the viewfinder is active. The timer and current save choice apply. On compatible devices with iOS 18 or later, Camera Control also offers system zoom. Screen controls remain available.
+
+### Decide what happens after a shot
+
+| After capture | What happens |
+| --- | --- |
+| **Review** | Inspect the shot before saving. Retake discards it. Save Original keeps the entire camera file. |
+| **Quick Capture** | Automatically saves **only the full original**, including content outside a square or wide frame. The preview stays live. The shutter becomes available after the write and camera readiness checks. Tap the last shot to export the frame separately. |
+| **Save and Review** | Opens Review while saving the full original. Wait for **Original saved**. Close keeps it, and Export creates a separate copy. There is no second original save. |
+
+A failed automatic save keeps the shot in Review. Grant add-only access in Settings or free storage and retry the original save. The previous thumbnail stays until a write succeeds. Keep Framer open until recovery finishes. An unsaved shot exists in memory and can be lost if the process exits.
+
+### Open an existing picture
+
+Tap the empty photo button or **… → Choose photo…** to use the system Photos picker. Once you have saved a photo, the thumbnail opens that session’s last saved file in Review. The picker is still available under **…**. Framer does not request library browsing access. An iCloud download may require a connection. Cancel during loading to return to the camera.
+
+JPEG, HEIF/HEIC and PNG stills open upright at their existing aspect ratio. The picker provides the selected representation. Make an adjustment or choose a style, then **Export… → Save Edited**. The source stays untouched. RAW, animated media and Live Photo motion editing are outside this workflow.
 
 ### Take a shot with Guide
 
 1. Switch to **Guide** and pause. If there is no clear shot, slowly scan your surroundings and pause again. Framer only knows what has been in view.
 2. Look at the small reference beside the direction. The corners show where that photograph sits in your current view. Follow one arrow at a time. Tap the circular arrows to skip the idea and look for another.
 3. Center the view first. If a zoom button appears, tap it to apply the suggestion, or pinch manually. The camera checks the actual view after a zoom or lens change. **Find this view again** means the reference is still pinned. Return to the scene in the thumbnail or skip it.
-4. When the frame and shutter ring turn green, **Ready to capture** and a light tap signal that the view matches. You can shoot at any time. Check focus and edges yourself. The shutter takes the complete high-resolution photo. Guide never applies a crop to the file.
+4. Pause when the framing lines up. If a setting could help, tap the suggestion for an explanation. Tap **Apply** or **Focus** to see the change in the live preview. Tap **Undo** at the top to restore the previous setting. Tap **×** to keep your current settings. Framer checks the result against the same reference.
+5. When the frame and shutter ring turn green, **Ready to capture** and a light tap signal that the view matches. You can shoot at any time. Check focus and edges yourself. The shutter takes the complete high-resolution photo. Guide never applies a crop to the file.
+
+### Capture suggestions
+
+Guide and Coach can suggest protecting bright detail, lifting a backlit face or focusing on a face away from the current focus point. A brightness change affects the entire photo. Check both the subject and background in the preview. Framer leaves ISO, shutter speed and white balance under camera control. Automatic processing can produce a different result from the preview.
+
+You can always press the shutter without accepting an adjustment. Applied settings can persist across shots. **Undo** is available while the camera still matches the applied setting. Use **±** and tap the EV number to reset exposure compensation to zero. A manual focus tap takes precedence over focus suggestions.
+
+In **Review**, tap the information button for the camera reading just before the shot and any available original file details. Missing tags stay unknown. See the [capture implementation and evaluation](docs/IMPLEMENTATION_GUIDE.md#stage-5--intelligent-capture).
 
 ### Other modes
 
-- **Photo** turns off analysis. Focus, exposure, zoom, timer, flash and the optional grid stay available.
-- **Coach** remains the startup mode. It acknowledges a strong photograph and may offer one suggestion about light, room around the subject, a distracting background or a clear tilt. Tap the information icon for **Why this works**. Weak evidence can leave the advice area blank.
+- **Photo** turns off live analysis. Focus, exposure, zoom, timer, flash and the optional grid stay available. All three modes share Review.
+- **Coach** is the default startup mode. It acknowledges a strong photograph and may offer one suggestion about light, room around the subject, a distracting background or a clear tilt. Tap the information icon for **Why this works**. Weak evidence can leave the advice area blank.
 
 | Action | Control |
 | --- | --- |
@@ -28,18 +63,29 @@ Framer is an iPhone camera. **Guide** finds one shot in the scene and helps you 
 | Choose a coaching subject | In Coach, hold for about 0.4 seconds. Lift inside a dashed candidate. Green corners indicate a composition lock. Tap **Release** to return to automatic selection. Focus and exposure stay independent. |
 | Zoom | Pinch or tap a device-specific preset. Pinch values between presets appear separately. Available focal lengths vary. AVFoundation can use digital crop or change the physical lens according to scene conditions. |
 | Adjust brightness | Tap **±**, drag the exposure compensation slider, tap the EV value to reset, then tap the checkmark. |
-| Flash and timer | Use the top-left controls. Flash choices depend on hardware. Set the timer to off, 3 or 10 seconds. Tap the shutter during a countdown to cancel. |
+| Flash and timer | Use the controls along the top or left edge. Flash choices depend on hardware. Set the timer to off, 3 or 10 seconds. Tap the shutter during a countdown to cancel. |
 | Grid and diagnostics | The optional thirds grid hides while a guide is pinned. Under **…**, enable **Diagnostics** for roll, technique evidence, crop decisions and timing. **Compare raw boxes** shows orange Vision rectangles beside stabilized corners. |
-| Revisit a photo | The lower-left thumbnail opens the most recent saved preview from this app session. Retaken photos are discarded. No library browsing permission is needed. |
+| Revisit a photo | The thumbnail opens this session’s last saved image for editing. Retaken photos are discarded. No library browsing permission is needed. |
 
-The app uses only native Apple frameworks. It keeps live buffers on the serial frame queue and never saves or uploads them. It uses an in-memory preview for the thumbnail. No credentials, dependencies, custom models or backend are required.
+The app uses only native Apple frameworks. It keeps live buffers on the serial frame queue and never saves or uploads them. It holds one recent encoded photo and a small thumbnail in memory. No credentials, dependencies, custom models or backend are required.
+
+## Review and edit
+
+Review starts with the selected frame. Hold the picture or tap Compare to see the full original when a frame trims the edges. **As framed** and Reset remove edits within the chosen frame. **Save… → Save Framed** exports that frame alone as an SDR JPEG. **Save Both** also keeps the entire original. When the original is already saved, use **Export…** for just the new copy. A **Suggested fix** addresses a measured issue. A **Creative idea** offers another way to interpret the light, shapes or colors. Even when Framer recommends keeping the original, you can explore other looks. Suggestions for a pinned Guide shot preserve the framing and exclude monochrome.
+
+1. Tap a thumbnail to select a treatment. A star marks the recommendation when there is one. Swipe the strip and use **…** for more choices when available. Natural, Cinematic, Film, Moody, Vibrant and Monochrome depend on the photograph. Tap the information button for details. To try a recommendation temporarily use **Preview**, then **Cancel** or **Apply**.
+2. Drag the percentage slider to vary the treatment. Hold the picture or tap the split rectangle to compare with the original. Values you set manually stay fixed across style changes and at 0% intensity. Each new selection starts at 100%. **Original** clears the treatment and manual settings together. Undo restores them.
+3. **Adjust** opens Light, Color and Crop. Swipe the row of controls for more options. Drag the slider, tap the number to clear one adjustment, or **Reset** to clear all. Crop trims each edge by a percentage. Straightening trims the corners. Use undo and redo at the top. **Done** closes the controls.
+4. For a new unsaved shot, once you apply or adjust an edit, tap **Save…** and choose **Save Original**, **Save Edited** or **Save Both**. Each version is a separate Photos asset. The recent thumbnail shows the edit when you save both.
+
+**Save Both to keep the source alongside the edit.** Only the original preserves the exact camera file, HDR data and full metadata. Save Edited alone keeps only the rendered copy. The copy is a high-quality SDR JPEG made from the full source with your crop, selected camera tags and an sRGB or Display P3 profile. The review display is SDR. Recipes and undo history live only in the current review. See [editing decisions and limitations](docs/IMPLEMENTATION_GUIDE.md#stage-6--intelligent-photo-review-and-editing).
 
 ## Data flow
 
 ```text
-Rear camera → AVCaptureSession                         CameraService actor
-                 ├─ preview layer ───────────────────→ 3:4 viewfinder
-                 ├─ photo output → original + preview → review → Save → Photos
+Front or rear → AVCaptureSession                         CameraService actor
+                 ├─ preview layer ───────────────────→ selected frame
+                 ├─ photo output → original bytes → auto-save and/or Review → Photos
                  └─ video data output                 serial frame queue
                         ↓ Coach / Guide, sampled at up to 4 Hz
                  VisionAnalyzer + scene change sample
@@ -56,7 +102,8 @@ Rear camera → AVCaptureSession                         CameraService actor
                     shared color, tone and edges → techniques + optional Vision aesthetics → verdict
                         ↓ Guide only
                     find a relationship → check real reachable views → confirm one idea
-                    pinned reference → register current pixels → direction or readiness
+                    pinned reference → register current pixels → direction or aligned view
+                    Coach / aligned Guide → check light, subject and camera state → optional action
 ```
 
 On iOS 18 and later Framer tries Apple's Vision aesthetics request. iOS 17 and unavailable requests use the same scene measurements without the learned signal. Light, contrast, edges, symmetry, repetition, quiet areas and subject placement can support a verdict. Exposure and fine detail stay separate from appeal. A dark scene, a utility flag or soft background alone never triggers a correction.
@@ -69,17 +116,28 @@ Only visible content can become a target. Names such as **A pool of light** desc
 
 Debug builds provide **… → Open test image…**, **Sample scene** and **Return to camera**. The simulator starts with a generated scene. A still uses the whole upright image and gets one analysis. In Guide, choose **… → Compare frames…** to see the input, proposed view and a simulated attempt to follow the directions. A still never triggers live capture readiness. The comparison can also import a matching Stage 3 JSON report.
 
+Use **… → Review test photo…** in Debug to exercise editing with a local file. Use `-FramerLeft`, `-FramerRight` or `-FramerPortrait` to request a simulator interface orientation. The simulator argument `-FramerReview` opens the sample in Review. Add `-FramerAdjust` to open the sliders, or `-FramerFixture` to use `Documents/FramerReview.jpg` in the simulator app container.
+
 For an independent local check on a Mac with Xcode and macOS 14 or later, run the same Vision and composition code from Terminal or VS Code.
 
 ```sh
 Tools/analyze
 Tools/analyze --guide "/path/to/room.jpg" "/path/to/facade.jpg"
 Tools/analyze --portrait-guide "/path/to/room.jpg"
+Tools/analyze --capture "/path/to/test.jpg"
+Tools/analyze --capture-pair "/path/to/automatic.heic" "/path/to/adjusted.heic"
+Tools/analyze --edits "/path/to/portrait.heic" "/path/to/street.jpg"
 Tools/analyze --pairs "/path/to/street.jpg" "/path/to/portrait.heic"
 Tools/analyze --compare "/path/to/room.jpg" "/path/to/facade.jpg"
 ```
 
 **--guide** writes numbered sheets under `.build/comparisons/<run>/` for the local samples you supply. Read left to right as the unguided image, the idea and the simulated result. A single image means Guide kept searching. **--portrait-guide** begins each trial with a centered 3:4 view and runs Vision again. Inspect the edges and choose which photograph you prefer before opening the log. The log includes directions, tracking failures, overlap and timings. These replays cannot establish usability on a phone.
+
+**--capture** prints original metadata and an isolated assessment with assumed automatic settings. **--capture-pair** also writes a side-by-side `pair.jpg` for two files you supply, automatic on the left. Use the full originals to judge fine detail. These commands never change the originals or simulate camera processing.
+
+**--edits** uses explicit local files and available file exposure bias. It has no live Guide history. Read the numbered sheet as original, primary recommendation and decoded full-size export. A single picture means keep the original. Inspect `N-1.jpg` at full size when present. The log lists optional styles and rejected renders.
+
+**--compare-edits** takes a saved Stage 6 `--edits` log followed by the same files in order. Keep the previous comparison folder in place. The private `N-review.jpg` sheets show the original, previous and new recommendations, alternatives and rejected renders with their settings and reasons. See the [Stage 6.5 evaluation](docs/IMPLEMENTATION_GUIDE.md#stage-65--creative-intelligence-and-editing-refinement).
 
 **--pairs** runs the older Explore search with a tight center control. **--compare** also compiles Stage 3 from local Git commit `c5f7383`. It leaves the checkout alone. The JPEG order is original, Stage 3, legacy Explore and tight control. The numbered JSON contains the Stage 3 measurements. Open that JSON via **Load Stage 3 report…** with the same full image in the Debug comparison. Current Coach calculations can differ from historical results. Keep test images and reports private.
 
@@ -98,11 +156,23 @@ xcodebuild -project Framer.xcodeproj -scheme Framer -configuration Release \
   -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build
 ```
 
-Stage 4 passed 90 simulator tests, the signed iPhone Debug build and the unsigned iPhone Release build with Xcode 27.3. On 44 local inputs Guide suggested eight reframes, kept eleven views and passed on 25. The [comparison notes](docs/IMPLEMENTATION_GUIDE.md#photographic-review) cover the shots that worked, the ones that lost context and the limits of that exercise.
+Stage 7 retained the 136-test baseline and added 23 tests. See the [Stage 7 implementation and measurements](docs/IMPLEMENTATION_GUIDE.md#stage-7--everyday-camera) for the simulator, build and matched Mac results. Live camera and Photos behavior still requires field checks.
 
 ## Manual iPhone checklist
 
 Record the device model, OS, lighting, active lens and any differences between the preview and full saved photo. Use subjects you have permission to photograph.
+
+### Stage 7 field check
+
+- [ ] Record model, OS, free space, light and thermal state. Cold-launch into each preferred mode, time the first usable shutter and repeat from the background. Change all preferences, relaunch, reset and verify the defaults. Check that EV, subject lock, timer and zoom do not return after backgrounding.
+- [ ] On each camera and in Photo, Coach and Guide, try portrait and both landscape directions with every ratio. Place readable text, a face and a straight edge near each corner. Check preview, raw boxes, grid, level, tap location and the full original. Compare every edge with Save Framed and an edited export in Photos. Inspect pixel dimensions, orientation and mirror direction.
+- [ ] Turn 90° and 180° while searching, following an arrow, locked, adjusting EV, pinching and during timer and shutter processing. Confirm fresh guidance in the new frame and a fixed orientation for the shot already taken. Try rotation lock, face-up, small tilts and repeated turns. Check pan and tilt directions against the visible target.
+- [ ] Switch front and rear repeatedly. Try both mirror settings, a single face, people near opposite edges and a group against clutter or backlight. Check headroom, tap metering, focus, supported zoom, flash availability and no inherited boxes or settings. Include a fixed-focus camera and a portrait-mounted front sensor if available.
+- [ ] Run all three capture behaviors. Count assets after original, framed, edited and both. Quick Capture with 16:9 must retain the full source. Reopen its thumbnail and export the frame. Save and Review should add one original even with rapid taps, then one copy only on export.
+- [ ] Deny Photos on the first automatic save, grant permission and retry. Test low storage, interruption, lock and background during capture and saving. Check that no success or new thumbnail appears on failure. Retry, then open and verify the actual asset. Test a denied camera with the picker still available.
+- [ ] Try volume up and down and Camera Control where supported. Check one shot per release, hold and cancel, timer cancellation, rapid input, busy state, zoom slider and lens handoff. Check system volume in Review, Settings and outside Framer. Repeat with haptics off.
+- [ ] Import a rotated JPEG, HEIF, Display P3 and HDR originals, a very large image, an unsupported file and an iCloud-only image. Cancel the picker and an active download. Try offline failure followed by retry. Verify style strength, undo, crop, straighten, compare and exported SDR color. Confirm unchanged source and no added asset on Close.
+- [ ] Check safe areas, VoiceOver, large text, one-handed reach and shutter access on small and large phones. Stress 20 sequential Quick shots, rapid retakes and repeated full-resolution imports and exports. Record request, shot, review, save, analysis Hz, thermal state, peak and settled memory, dropped frames and return-to-shutter time with Diagnostics and Instruments. Check the signed Release configuration on a phone before drawing performance conclusions.
 
 ### Camera and capture
 
@@ -111,7 +181,7 @@ Record the device model, OS, lighting, active lens and any differences between t
 - [ ] In all three modes, pinch slowly and quickly across the range. Tap every offered preset, reverse a ramp and return to 1×. Compare the hardware factor, displayed value and active camera in Diagnostics. Try a single-wide phone and a multi-camera phone when available.
 - [ ] Repeat lens transitions in daylight, low light and close focus. Confirm old boxes and advice clear and do not reappear at stale positions. Check that a new detection follows the same subject location on the preview.
 - [ ] Position text or a grid near all four edges. Compare framing, orientation and zoom with the saved original at each preset. Inspect delivered pixel dimensions in Photos. Check a portrait scene for geometric distortion near the edges.
-- [ ] Try available flash modes, including Auto in both bright and dark scenes. Verify flash behavior at capture and disabled controls on unsupported hardware.
+- [ ] Try available flash modes, including Auto in both bright and dark scenes. Verify flash behavior at capture and absence of unsupported choices.
 - [ ] Take immediate, 3-second and 10-second shots. Cancel by tapping the shutter again and by backgrounding during countdown. Check rapid taps, review, Retake, Save, denied Photos access and a retry after granting permission.
 - [ ] Open the thumbnail after saving. Verify Retake leaves the previous saved thumbnail intact and starting a new session clears it.
 
@@ -123,6 +193,29 @@ Record the device model, OS, lighting, active lens and any differences between t
 - [ ] Check centered, thirds and edge placements. Roll both ways near a visible horizon. Confirm a single appropriate tip and silence when evidence disappears.
 - [ ] Switch to Photo during inference and back to Coach. Confirm boxes and advice clear immediately, grid and camera controls continue working, and Diagnostics reports Vision off in Photo.
 - [ ] Measure Hz and Vision latency during sustained use in all three modes. Compare responsiveness, heat, CPU, memory and dropped frames in Instruments. Record real device results separately from synthetic timings.
+
+### Stage 6.5 creative field check
+
+- [ ] Compare the original and suggested look before reading the explanation. Try portraits across skin tones, mixed indoor light, a car against bright pavement, geometric facades, sunset, an intentional silhouette and a quiet night street. Record when a different style or the original wins.
+- [ ] Try 0%, halfway and 100%. Switch styles rapidly, set a manual control to zero, crop, switch styles again, undo, redo and reset. Check that overrides survive until Original or Reset. Compare the selected version with the saved JPEG at full size.
+- [ ] Retake during style generation, then shoot a different subject. Check for stale thumbnails, heat, memory pressure, slider lag and shutter delay. Repeat at maximum still resolution on an older phone when available.
+- [ ] Compare moderate backlight, isolated glare and a broad bright patch. Try a moving subject, manual negative EV, tap focus and a lens handoff. Check that advice stays quiet when unsafe and Guide never loses its intended view because of review.
+
+### Stage 6 review field check
+
+- [ ] In each mode, take a shot and immediately retake while analysis runs. Aim at a different subject. Check that the camera resumes promptly and that no previous idea or edit appears. Repeat with immediate Save Original, backgrounding, a timer and denied add-only access followed by retry.
+- [ ] Try a backlit face and varied skin tones, flat indoor light, a bright street, strong shadows, a sunset, a night scene, a silhouette and an already strong minimalist view. Look for preserved color, highlight detail, skin texture and shadow noise. Record missed suggestions and unnecessary ones.
+- [ ] Capture a guided facade, a portrait in its setting and a shadow study. Check that the reference, exposure decision and context survive. Try Preview, the alternate when present, hold to compare, Cancel, Apply, dismiss, manual controls, undo, redo and reset. Try VoiceOver and larger text.
+- [ ] Try a tilted horizon and trim different edges. Save each of the three ways on separate shots. Check the asset count, thumbnail, dimensions, orientation and available EXIF in Photos. Compare the full export against the preview at the edges and on fine detail. Confirm that Save Both retains the HDR original alongside the SDR copy on a capable device.
+- [ ] Repeat at maximum resolution. Measure shutter-to-review time, slider response, peak memory, export time, heat and the next shutter response. Compare the original and edit before reading the explanation. Record which one you would keep and why.
+
+### Stage 5 capture field check
+
+- [ ] Start at zero EV with flash off. Take an automatic shot first. Without moving, take a second after accepting a suggestion and waiting for the camera to settle. Keep the same zoom, subject and lighting. Save both, and record any missed suggestion or case where automatic was preferable.
+- [ ] Try sky over a street, sunset, a backlit portrait, a deliberate silhouette and an already well-exposed view. Check bright detail, face visibility, shadow noise and warmth. Try mixed indoor light, a night street and handheld low light. Watch for unhelpful corrections.
+- [ ] Try a moving person, passing vehicle and static architecture. Compare sharpness and motion blur at full size. Tap to focus before a suggestion, then test the separate Coach subject lock. Try a repeated pattern and cross a lens handoff while guided.
+- [ ] Check **Apply**, **Focus**, **×**, **Undo**, the EV slider and zero reset. Confirm the reference survives. Try firing immediately, switching modes, enabling flash, setting a timer, backgrounding and returning. Check for stale prompts, oscillation, heat and shutter delay.
+- [ ] Compare **Review → information button** with the saved file metadata. Check dimensions, ISO, duration, exposure bias, flash and focal length when present. Compare the two photos before looking at the numbers. Record the device and OS.
 
 ### Stage 4 photographic field check
 

@@ -66,7 +66,19 @@ struct DiagnosticsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             if !model.testing {
+                let state = model.controls.device
                 Text(model.controls.lens)
+                Text(model.timing)
+                Text("Thermal \(ProcessInfo.processInfo.thermalState.rawValue) · \(model.geometry.degrees)°")
+                Text(String(format: "ISO %.0f · %.1f ms · %+.2f EV", state.iso, state.seconds * 1000, model.controls.bias))
+                if let kelvin = state.kelvin { Text(String(format: "WB %.0f K · lens %.2f", kelvin, state.lensPosition)) }
+                if let reason = model.captureAdvice.explanation { Text(reason) }
+                if model.captureAdvice.subjectMoving { Text("Possible subject motion") }
+                if let proposal = model.suggestion {
+                    let e = proposal.evidence
+                    Text(String(format: "Upper white %.0f%% · subject %.2f", e.brightTop * 100,
+                                e.metrics.subjectBrightness ?? 0))
+                }
                 Text(String(format: "HW %.2f   UI %.2f×", model.controls.zoom,
                             model.controls.scale.displayed(model.controls.zoom)))
             }

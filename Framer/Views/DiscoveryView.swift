@@ -29,7 +29,9 @@ struct CoachVerdict: View {
                 .buttonStyle(.plain)
                 .disabled(value.why.isEmpty && action == nil)
                 .accessibilityHint("Why this works")
-                .sheet(isPresented: $showingWhy) {
+                .onChange(of: showingWhy) { model.explaining = showingWhy }
+                    .onDisappear { model.explaining = false }
+                    .sheet(isPresented: $showingWhy) {
                     NavigationStack {
                         ScrollView {
                             VStack(alignment: .leading, spacing: 12) {
@@ -40,6 +42,9 @@ struct CoachVerdict: View {
                                     }
                                 }
                                 if !value.why.isEmpty { Text(value.why) }
+                                if let reason = model.captureAdvice.explanation, action == nil {
+                                    Text(reason).foregroundStyle(.secondary)
+                                }
                                 if let strength = value.strength, value.action != nil { Text(strength.technique.why) }
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)

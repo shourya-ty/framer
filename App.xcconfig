@@ -1,7 +1,8 @@
 PRODUCT_BUNDLE_IDENTIFIER = com.example.Framer
-INFOPLIST_KEY_NSCameraUsageDescription = Framer uses the rear camera for photos and on-device composition guidance.
+INFOPLIST_KEY_NSMotionUsageDescription = Framer uses motion to show the optional camera level.
+INFOPLIST_KEY_NSCameraUsageDescription = Framer uses the front and rear cameras for photos and on-device composition guidance.
 INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = Save the photo you selected to your library.
 INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES
 INFOPLIST_KEY_UILaunchScreen_Generation = YES
-INFOPLIST_KEY_UISupportedInterfaceOrientations = UIInterfaceOrientationPortrait
+INFOPLIST_KEY_UISupportedInterfaceOrientations = UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
 INFOPLIST_KEY_UIRequiresFullScreen = YES

@@ -2,11 +2,12 @@ import AVFoundation
 import os
 
 enum CameraError: LocalizedError {
-    case unsupported, captureFailed, libraryDenied
+    case unsupported, captureFailed, libraryDenied, settingChanged
 
     var errorDescription: String? {
         switch self {
-        case .unsupported: "A compatible rear camera is unavailable."
+        case .settingChanged: "Camera settings changed. Check the preview and try again."
+        case .unsupported: "A compatible camera is unavailable."
         case .captureFailed: "Couldn’t take this photo. Please try again."
         case .libraryDenied: "Allow Framer to add photos in Settings, then try saving again."
         }
@@ -26,12 +27,19 @@ actor CameraService {
     // and scoped to the lock. No caller can retrieve the session.
     private let storage = OSAllocatedUnfairLock(uncheckedState: AVCaptureSession())
     private let photos = AVCapturePhotoOutput()
+    private var readiness: AVCapturePhotoOutputReadinessCoordinator?
     private let video = AVCaptureVideoDataOutput()
     private let frameQueue = DispatchQueue(label: "Framer.frames", qos: .userInitiated)
     private let processor: FrameProcessor
     nonisolated let analysis: AsyncStream<AnalysisResult>
     nonisolated let settings = OSAllocatedUnfairLock(initialState: AnalysisSettings())
     private var device: AVCaptureDevice?
+    private var angles = SensorAngles()
+    private var canSwitch = false
+    nonisolated let hardware = HardwareControls()
+    private lazy var frontCamera = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front)
+        ?? AVCaptureDevice.default(.builtInTrueDepthCamera, for: .video, position: .front)
+        ?? AVCaptureDevice.default(.builtInUltraWideCamera, for: .video, position: .front)
     private var shot: PhotoCapture?
     private var lensObservation: NSKeyValueObservation?
     nonisolated let lensChanges: AsyncStream<Void>
@@ -89,6 +97,10 @@ actor CameraService {
         }
     }
 
+    private var resetRequested = false
+
+    func resetOnNextStart() { resetRequested = true }
+
     private func start(_ session: AVCaptureSession) {
         guard wantsCamera else { return }
         guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else {
@@ -97,6 +109,8 @@ actor CameraService {
         }
         do {
             if device == nil { try configure(session) }
+            else if resetRequested, let device, shot == nil { try resetControls(device) }
+            resetRequested = false
             if observers.isEmpty { observeSession(session) }
             if let device, device.isVirtualDevice, lensObservation == nil {
                 let changes = lensChanged
@@ -163,22 +177,87 @@ actor CameraService {
         video.alwaysDiscardsLateVideoFrames = true
         video.setSampleBufferDelegate(processor, queue: frameQueue)
 
-        // Upright rear camera. Keep the video data in sensor orientation.
-        guard let still = photos.connection(with: .video), still.isVideoRotationAngleSupported(90),
-              let frames = video.connection(with: .video), frames.isVideoRotationAngleSupported(0)
-        else { throw CameraError.unsupported }
-        still.videoRotationAngle = 90
+        guard let frames = video.connection(with: .video),
+              frames.isVideoRotationAngleSupported(0),
+              photos.connection(with: .video) != nil else { throw CameraError.unsupported }
         frames.videoRotationAngle = 0
+        if frames.isVideoMirroringSupported {
+            frames.automaticallyAdjustsVideoMirroring = false
+            frames.isVideoMirrored = false
+        }
+        if #available(iOS 26, *), photos.isCameraSensorOrientationCompensationSupported {
+            photos.isCameraSensorOrientationCompensationEnabled = false
+        }
+        angles = SensorAngles(device: camera, photoOutput: photos)
         if let largest = camera.activeFormat.supportedMaxPhotoDimensions.max(by: {
             Int64($0.width) * Int64($0.height) < Int64($1.width) * Int64($1.height)
         }) {
             photos.maxPhotoDimensions = largest
         }
         photos.maxPhotoQualityPrioritization = .quality
-        try camera.lockForConfiguration()
-        camera.videoZoomFactor = ZoomScale(device: camera).wide
-        camera.unlockForConfiguration()
+        if readiness == nil {
+            readiness = AVCapturePhotoOutputReadinessCoordinator(photoOutput: photos)
+            readiness?.delegate = hardware
+        }
+        try resetControls(camera)
         device = camera
+        canSwitch = camera.position == .front || frontCamera != nil
+        installZoomControl(camera, session: session)
+    }
+
+    private func resetControls(_ camera: AVCaptureDevice) throws {
+        try camera.lockForConfiguration()
+        defer { camera.unlockForConfiguration() }
+        camera.videoZoomFactor = ZoomScale(device: camera).wide
+        if camera.isFocusPointOfInterestSupported { camera.focusPointOfInterest = CGPoint(x: 0.5, y: 0.5) }
+        if camera.isFocusModeSupported(.continuousAutoFocus) { camera.focusMode = .continuousAutoFocus }
+        if camera.isExposurePointOfInterestSupported { camera.exposurePointOfInterest = CGPoint(x: 0.5, y: 0.5) }
+        if camera.isExposureModeSupported(.continuousAutoExposure) { camera.exposureMode = .continuousAutoExposure }
+        if camera.minExposureTargetBias < camera.maxExposureTargetBias { camera.setExposureTargetBias(0) }
+    }
+
+    private func installZoomControl(_ camera: AVCaptureDevice, session: AVCaptureSession) {
+        if #available(iOS 18, *), session.supportsControls, camera.maxAvailableVideoZoomFactor > camera.minAvailableVideoZoomFactor {
+            let changes = lensChanged
+            let gate = settings
+            let zoom = AVCaptureSystemZoomSlider(device: camera) { _ in
+                gate.withLock { $0.invalidate(viewport: $0.viewport, enabled: false) }
+                changes.yield(())
+            }
+            if session.canAddControl(zoom) {
+                session.setControlsDelegate(hardware, queue: .main)
+                session.addControl(zoom)
+            }
+        }
+    }
+
+    func switchCamera() throws {
+        guard wantsCamera, shot == nil, let previous = device else { throw CameraError.unsupported }
+        try storage.withLockUnchecked { session in
+            guard session.isRunning, !session.isInterrupted else { throw CameraError.settingChanged }
+            lensObservation = nil
+            session.beginConfiguration()
+            if #available(iOS 18, *), session.supportsControls {
+                session.controls.forEach(session.removeControl)
+            }
+            session.outputs.forEach(session.removeOutput)
+            session.inputs.forEach(session.removeInput)
+            device = nil
+            do {
+                if previous.position == .front { try configure(session) }
+                else if let frontCamera { try install(frontCamera, on: session) }
+                else { throw CameraError.unsupported }
+            } catch {
+                // Both the attempted switch and rollback finish inside one
+                // outer configuration transaction. Reattach lens observation.
+                try? install(previous, on: session)
+                session.commitConfiguration()
+                start(session)
+                throw error
+            }
+            session.commitConfiguration()
+            start(session)
+        }
     }
 
     func controls() -> CameraControls {
@@ -187,7 +266,10 @@ actor CameraService {
         return CameraControls(scale: ZoomScale(device: device), zoom: device.videoZoomFactor,
                               exposure: device.minExposureTargetBias...device.maxExposureTargetBias,
                               bias: device.exposureTargetBias, flashModes: photos.supportedFlashModes,
-                              lens: active.localizedName)
+                              lens: active.localizedName, device: DeviceSnapshot(device),
+                              front: device.position == .front, canSwitch: canSwitch,
+                              canMirror: photos.connection(with: .video)?.isVideoMirroringSupported == true,
+                              angles: angles)
     }
 
     func zoom(to value: Double, ramp: Bool, request: Int) async throws -> Double? {
@@ -208,17 +290,52 @@ actor CameraService {
         return request == zoomRevision ? device.videoZoomFactor : nil
     }
 
-    func expose(_ bias: Float, request: Int) throws {
-        guard request > exposureRevision, wantsCamera, let device, shot == nil else { return }
+    // Never suspend with a configuration lock held. A missing completion
+    // during interruption times out and the caller refreshes from hardware.
+    func configureCapture(_ adjustment: CaptureAdjustment, change: CameraChange?,
+                          generation: Int, request: Int) async throws -> CameraControls {
+        guard request > exposureRevision, wantsCamera, !Task.isCancelled, let device, shot == nil,
+              storage.withLock({ $0.isRunning && !$0.isInterrupted }) else { throw CameraError.settingChanged }
         exposureRevision = request
-        try device.lockForConfiguration()
-        defer { device.unlockForConfiguration() }
-        let value = max(device.minExposureTargetBias, min(device.maxExposureTargetBias, bias))
-        device.setExposureTargetBias(value, completionHandler: nil)
+        let (events, completion) = AsyncStream.makeStream(of: Bool.self, bufferingPolicy: .bufferingNewest(1))
+        do {
+            try device.lockForConfiguration()
+            defer { device.unlockForConfiguration() }
+            let current = controls()
+            guard settings.withLock({ $0.generation == generation }) else { throw CameraError.settingChanged }
+            if let change {
+                guard change.to == adjustment, change.allowed(on: current) else { throw CameraError.settingChanged }
+            }
+            switch adjustment {
+            case .bias(let value):
+                guard value.isFinite, current.exposure.contains(value),
+                      current.exposure.lowerBound < current.exposure.upperBound else { throw CameraError.settingChanged }
+                device.setExposureTargetBias(value) { _ in completion.yield(true); completion.finish() }
+            case .focus(let point):
+                guard change != nil, current.device.focusPoint != nil else { throw CameraError.settingChanged }
+                device.focusPointOfInterest = point
+                device.focusMode = .continuousAutoFocus
+                completion.yield(true)
+                completion.finish()
+            }
+        }
+        let timeout = Task {
+            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            completion.finish()
+        }
+        defer { timeout.cancel() }
+        var iterator = events.makeAsyncIterator()
+        guard await iterator.next() == true, wantsCamera, request == exposureRevision, !Task.isCancelled
+        else { throw CameraError.settingChanged }
+        let actual = controls()
+        if let change, !change.reversed.matches(actual) { throw CameraError.settingChanged }
+        return actual
     }
 
-    func focus(at point: CGPoint) throws {
-        guard storage.withLock({ $0.isRunning }), let device else { return }
+    func focus(at point: CGPoint, generation: Int) throws {
+        guard settings.withLock({ $0.generation == generation }), shot == nil else { return }
+        guard storage.withLock({ $0.isRunning && !$0.isInterrupted }), let device,
+              (0...1).contains(point.x), (0...1).contains(point.y) else { return }
         try device.lockForConfiguration()
         defer { device.unlockForConfiguration() }
         if device.isFocusPointOfInterestSupported, device.isFocusModeSupported(.autoFocus) {
@@ -231,20 +348,24 @@ actor CameraService {
         }
     }
 
-    func capture(flash: AVCaptureDevice.FlashMode = .off) async throws -> ReviewPhoto {
+    func capture(flash: AVCaptureDevice.FlashMode, geometry: CameraGeometry) async throws -> CapturedFile {
         guard wantsCamera, storage.withLock({ $0.isRunning && !$0.isInterrupted }), shot == nil
         else { throw CameraError.captureFailed }
+        guard photos.captureReadiness == .ready else { throw CameraError.captureFailed }
+        guard geometry.apply(to: photos.connection(with: .video)) else { throw CameraError.unsupported }
+        let before = controls()
         let settings = AVCapturePhotoSettings()
         if photos.supportedFlashModes.contains(flash) { settings.flashMode = flash }
         settings.maxPhotoDimensions = photos.maxPhotoDimensions
         settings.photoQualityPrioritization = .quality
         defer { shot = nil }
+        let submitted = ProcessInfo.processInfo.systemUptime
         let data: Data = try await withCheckedThrowingContinuation { completion in
             let delegate = PhotoCapture(completion)
             shot = delegate
             photos.capturePhoto(with: settings, delegate: delegate)
         }
-        return try ReviewPhoto(data: data)
+        return CapturedFile(data: data, before: before, submittedAt: submitted)
     }
 
     #if DEBUG

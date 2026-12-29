@@ -1,0 +1,137 @@
+import Foundation
+import Observation
+import ImageIO
+import UniformTypeIdentifiers
+
+actor ReviewWorker {
+    private var base: CGImage?
+    private var id: UUID?
+    private var small: CGImage?
+    private var thumbnailID: UUID?
+
+    func decode(_ file: CapturedFile, imported: Bool = false) throws -> ReviewPhoto {
+        try Task.checkCancellation()
+        if imported {
+            guard let source = CGImageSourceCreateWithData(file.data as CFData, nil),
+                  PhotoRenderer.supports(source), CGImageSourceGetStatus(source) == .statusComplete
+            else { throw EditError.unsupported }
+        }
+        let result = try file.review()
+        try Task.checkCancellation()
+        return result
+    }
+
+    func analyze(_ photo: ReviewPhoto) throws -> EditReport {
+        try StyleAdvisor.evaluate(photo.preview, intent: photo.intent)
+    }
+
+    func thumbnail(_ photo: ReviewPhoto, recipe: EditRecipe) throws -> CGImage {
+        try Task.checkCancellation()
+        if thumbnailID != photo.id {
+            small = try PhotoRenderer.resized(photo.preview, limit: 168)
+            thumbnailID = photo.id
+        }
+        guard let small else { throw EditError.render }
+        return try PhotoRenderer.render(small, recipe: recipe)
+    }
+
+    func preview(_ photo: ReviewPhoto, recipe: EditRecipe) throws -> CGImage {
+        try Task.checkCancellation()
+        if id != photo.id {
+            base = try PhotoRenderer.resized(photo.preview, limit: 1440)
+            id = photo.id
+        }
+        guard let base else { throw EditError.render }
+        return try PhotoRenderer.render(base, recipe: recipe)
+    }
+
+    #if DEBUG
+    func sample(_ url: URL?) throws -> ReviewPhoto {
+        if let url {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            return try ReviewPhoto(data: Data(contentsOf: url))
+        }
+        let data = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil)
+        else { throw EditError.encode }
+        CGImageDestinationAddImage(destination, try TestScene.draw(), nil)
+        guard CGImageDestinationFinalize(destination) else { throw EditError.encode }
+        return try ReviewPhoto(data: data as Data)
+    }
+    #endif
+}
+
+@Observable @MainActor
+final class PhotoEditor {
+    struct Request: Equatable {
+        let id: UUID
+        let recipe: EditRecipe
+    }
+
+    let photo: ReviewPhoto
+    private static let assessor = ReviewWorker()
+    private let renderer = ReviewWorker()
+    private(set) var report: EditReport?
+    private(set) var analysisFailed = false
+    private(set) var rendered: CGImage?
+    private(set) var previewMS: Double?
+    private(set) var completed: Request?
+    private(set) var failure: Request?
+    var history = EditHistory()
+    var trying: EditSuggestion?
+    let thumbnails = ReviewWorker()
+
+    init(photo: ReviewPhoto) { self.photo = photo }
+
+    var request: Request { Request(id: photo.id, recipe: trying?.recipe ?? history.current) }
+    var ready: Bool { request.recipe.isOriginal || completed == request }
+    var current: CGImage {
+        request.recipe.isOriginal || failure == request ? photo.preview : rendered ?? photo.preview
+    }
+
+    func apply() {
+        guard let trying, ready else { return }
+        history.apply(trying.recipe)
+        self.trying = nil
+    }
+
+    func choose(_ idea: EditSuggestion?) {
+        trying = nil
+        if let idea { history.apply(history.current.selecting(idea)) }
+        else { history.reset() }
+    }
+
+    func analyze() async {
+        guard photo.editable, report == nil, !analysisFailed else { return }
+        do {
+            let result = try await Self.assessor.analyze(photo)
+            try Task.checkCancellation()
+            report = result
+        } catch {
+            if !Task.isCancelled { analysisFailed = true }
+        }
+    }
+
+    func render(_ work: Request) async {
+        guard work == request, !ready else { return }
+        failure = nil
+        do {
+            // SwiftUI cancels superseded tasks. Check again on the serial
+            // renderer so a long slider drag does not queue obsolete frames.
+            try Task.checkCancellation()
+            let started = ProcessInfo.processInfo.systemUptime
+            let image = try await renderer.preview(photo, recipe: work.recipe)
+            accept(image, for: work)
+            if completed == work { previewMS = (ProcessInfo.processInfo.systemUptime - started) * 1000 }
+        } catch {
+            if !Task.isCancelled && work == request { failure = work }
+        }
+    }
+
+    func accept(_ image: CGImage, for work: Request) {
+        guard !Task.isCancelled, work == request else { return }
+        completed = work
+        rendered = image
+    }
+}

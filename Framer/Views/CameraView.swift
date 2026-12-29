@@ -1,4 +1,5 @@
 import SwiftUI
+import PhotosUI
 import UniformTypeIdentifiers
 
 struct CameraView: View {
@@ -9,40 +10,49 @@ struct CameraView: View {
     @State private var importing = false
     #if DEBUG
     @State private var comparing = false
+    @State private var reviewingFile = false
     #endif
     @State private var exposureOpen = false
-    @State private var showRecent = false
+    @State private var settings = false
+    @State private var picking = false
+    @State private var selection: PhotosPickerItem?
     @State private var focusID = 0
 
     var body: some View {
         ZStack {
             Color(white: 0.045).ignoresSafeArea()
             if let photo = model.photo {
-                PhotoReviewView(photo: photo, busy: model.busy, retake: model.retake, save: model.save)
-            } else {
-                VStack(spacing: 0) {
-                    toolbar
-                    GeometryReader { proxy in
-                        Group {
-                            #if DEBUG
-                            if let test = model.testImage {
-                                Image(decorative: test.image, scale: 1)
-                                    .resizable().scaledToFit()
-                                    .overlay { overlays }
-                                    .accessibilityLabel("Static test image")
-                            } else { viewfinder }
-                            #else
-                            viewfinder
-                            #endif
-                        }
-                        .frame(width: proxy.size.width, height: proxy.size.height)
+                PhotoReviewView(photo: photo, busy: model.busy, state: model.originalState,
+                                retake: model.retake, save: model.save)
+                    .id(photo.id)
+            } else if model.file != nil && !model.busy {
+                VStack(spacing: 20) {
+                    Text("Preview unavailable")
+                    if model.originalState.canSave {
+                        Button("Save Original") { model.save(.original) }
                     }
-                    guidance
-                    controls
-                    modes
+                    Button(model.originalState.protected ? "Close" : "Discard and retake", action: model.retake)
+                }
+            } else {
+                cameraBody.disabled(model.importing)
+                if model.importing {
+                    VStack(spacing: 16) {
+                        ProgressView("Loading photo…")
+                        Button("Cancel", action: model.cancelImport)
+                    }.padding(28).background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18))
                 }
             }
         }
+        .background { OrientationReader(changed: model.rotate) }
+        .background {
+            HardwareShutter(enabled: model.canShoot && !settings && !picking && !importing) {
+                exposureOpen = false
+                model.shutter()
+            }
+        }
+        .sensoryFeedback(.impact(weight: .light), trigger: model.shutterCount) { _, _ in model.preferences.haptics }
+        .task { await model.observeHardware() }
+        .task { await model.observeReadiness() }
         .task { await model.observe() }
         .task { await model.observeAnalysis() }
         .task { await model.observeLenses() }
@@ -50,16 +60,11 @@ struct CameraView: View {
             if state != .running { focusPoint = nil; exposureOpen = false }
         }
         .onChange(of: model.zooming) { _, zooming in if zooming { focusPoint = nil } }
-        .sheet(isPresented: $showRecent) {
-            NavigationStack {
-                if let recent = model.recent {
-                    Image(decorative: recent, scale: 1).resizable().scaledToFit()
-                        .navigationTitle("Last saved photo")
-                        .navigationBarTitleDisplayMode(.inline)
-                        .toolbar { Button("Done") { showRecent = false } }
-                }
-            }
-            .preferredColorScheme(.dark)
+        .onChange(of: model.geometry) { focusPoint = nil }
+        .sheet(isPresented: $settings) { CameraSettings(model: model) }
+        .photosPicker(isPresented: $picking, selection: $selection, matching: .images, preferredItemEncoding: .current)
+        .onChange(of: selection) { _, item in
+            if let item { model.pick(item); selection = nil }
         }
         #if DEBUG
         .sheet(isPresented: $comparing) {
@@ -68,7 +73,10 @@ struct CameraView: View {
             }
         }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.image]) { result in
-            do { model.loadImage(try result.get()) }
+            do {
+                let url = try result.get()
+                if reviewingFile { model.loadReview(url) } else { model.loadImage(url) }
+            }
             catch { model.message = error.localizedDescription }
         }
         #if targetEnvironment(simulator)
@@ -77,42 +85,110 @@ struct CameraView: View {
             let args = ProcessInfo.processInfo.arguments
             if args.contains("-FramerGuide") { model.mode = .guide }
             if args.contains("-FramerDiagnostics") { model.diagnostics = true }
-            let fixture = URL.documentsDirectory.appendingPathComponent("FramerTest.jpg")
-            model.loadImage(args.contains("-FramerFixture") ? fixture : nil)
+            let fixture = URL.documentsDirectory.appendingPathComponent(
+                args.contains("-FramerReview") ? "FramerReview.jpg" : "FramerTest.jpg")
+            let url = args.contains("-FramerFixture") ? fixture : nil
+            if args.contains("-FramerReview") { model.loadReview(url) } else { model.loadImage(url) }
         }
         #endif
         #endif
         .onChange(of: scenePhase, initial: true) { _, phase in
             model.update(active: phase == .active)
+            if phase == .background { model.background() }
         }
         .onDisappear { model.update(active: false) }
         .alert("Framer", isPresented: Binding(get: { model.message != nil }, set: { if !$0 { model.message = nil } })) {
+            if model.needsLibrarySettings {
+                Button("Open Settings") { openURL(URL(string: UIApplication.openSettingsURLString)!) }
+            }
             Button("OK") { model.message = nil }
         } message: { Text(model.message ?? "") }
     }
 
-    private var toolbar: some View {
-        HStack(spacing: 2) {
-            if model.testing {
-                Text("TEST IMAGE").font(.caption.bold()).tracking(1.5).padding(.leading, 8)
-            } else {
-                flashMenu
-                timerMenu
+    @Environment(\.verticalSizeClass) private var verticalSize
+    private var landscape: Bool { verticalSize == .compact }
+    private var rail: AnyLayout {
+        landscape ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
+    }
+
+    private var cameraBody: some View {
+        let layout = landscape ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
+        return layout {
+            toolbar.opacity(model.controlsFullscreen ? 0 : 1)
+            VStack(spacing: 0) {
+                GeometryReader { proxy in
+                    Group {
+                        #if DEBUG
+                        if let test = model.testImage {
+                            Image(decorative: test.image, scale: 1)
+                                .resizable().scaledToFit()
+                                .overlay { overlays }
+                                .accessibilityLabel("Static test image")
+                        } else { viewfinder }
+                        #else
+                        viewfinder
+                        #endif
+                    }
+                    .frame(width: proxy.size.width, height: proxy.size.height)
+                }
+                guidance.opacity(model.controlsFullscreen ? 0 : 1)
+                if !model.testing && model.preferences.behavior.automatic {
+                    Text(model.preferences.behavior == .quick ? "Quick · Full original only" : "Auto-save original + review")
+                        .font(.caption2.weight(.medium)).foregroundStyle(Color.signal)
+                        .padding(.bottom, 4)
+                }
             }
-            Spacer()
-            Button { model.grid.toggle() } label: {
+            controls
+            modes.opacity(model.controlsFullscreen ? 0 : 1)
+        }
+    }
+
+    private var toolbar: some View {
+        rail {
+            if model.testing {
+                Text("TEST").font(.caption.bold()).tracking(1).frame(width: 44, height: 44)
+            } else {
+                if model.controls.flashModes.count > 1 { flashMenu }
+                timerMenu
+                Menu {
+                    Picker("Frame", selection: $model.preferences.aspect) {
+                        ForEach(PhotoAspect.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }
+                } label: {
+                    Text(model.preferences.aspect.rawValue).font(.subheadline.bold()).frame(width: 46, height: 44)
+                }
+                .accessibilityLabel("Photo aspect ratio")
+                .accessibilityValue(model.preferences.aspect.rawValue)
+                .disabled(model.busy || model.countdown != nil)
+            }
+            Spacer(minLength: 0)
+            if model.undoChange != nil && !model.testing && model.status == .running {
+                Button("Undo", systemImage: "arrow.uturn.backward", action: model.undoAdjustment)
+                    .labelStyle(.iconOnly).foregroundStyle(Color.signal).frame(width: 44, height: 44)
+                    .disabled(model.settingPending || model.busy || model.zooming || model.countdown != nil)
+            }
+            Spacer(minLength: 0)
+            if model.controls.canSwitch && !model.testing {
+                Button("Switch camera", systemImage: "arrow.triangle.2.circlepath.camera", action: model.switchCamera)
+                    .font(.title3).labelStyle(.iconOnly).frame(width: 44, height: 44)
+                    .disabled(model.status != .running || model.busy || model.zooming || model.countdown != nil || model.settingPending)
+            }
+            Button { model.preferences.grid.toggle() } label: {
                 Image(systemName: "grid").frame(width: 44, height: 44)
                     .foregroundStyle(model.grid ? Color.signal : .white)
             }
             .accessibilityLabel("Thirds grid")
             .accessibilityValue(model.grid ? "On" : "Off")
             Menu {
+                Button("Camera settings", systemImage: "gearshape") { settings = true }
+                Button("Choose photo…", systemImage: "photo.on.rectangle") { picking = true }
                 Toggle("Diagnostics", isOn: $model.diagnostics)
                 if model.diagnostics {
                     Toggle("Compare raw boxes", isOn: $model.compareBoxes)
                 }
                 #if DEBUG
-                Button("Open test image…", systemImage: "photo") { importing = true }
+                Button("Open test image…", systemImage: "photo") { reviewingFile = false; importing = true }
+                Button("Review test photo…", systemImage: "slider.horizontal.3") { reviewingFile = true; importing = true }
                 Button("Sample scene", systemImage: "sailboat") { model.loadImage(nil) }
                 if model.testing {
                     if model.mode == .guide && model.discovery != nil {
@@ -126,18 +202,8 @@ struct CameraView: View {
             .disabled(model.busy || model.countdown != nil)
         }
         .tint(.white)
-        .padding(.horizontal, 12)
-        .overlay {
-            if model.diagnostics, let level = model.level {
-                Label(String(format: "%.1f°", abs(level)), systemImage: abs(level) <= 1
-                      ? "equal" : level > 0 ? "arrow.clockwise" : "arrow.counterclockwise")
-                    .font(.caption.monospacedDigit().bold())
-                    .foregroundStyle(abs(level) <= 1 ? Color.signal : .white)
-            } else if !model.testing {
-                Text("FRAMER").font(.caption2.bold()).tracking(2.5).foregroundStyle(.secondary)
-            }
-        }
-        .frame(height: 46)
+        .padding(landscape ? .vertical : .horizontal, 6)
+        .frame(width: landscape ? 52 : nil, height: landscape ? nil : 46)
     }
 
     private var flashMenu: some View {
@@ -211,7 +277,7 @@ struct CameraView: View {
                 } else {
                     VStack {
                         Spacer()
-                        if exposureOpen { exposureStrip }
+                        if exposureOpen && model.controls.exposure.lowerBound < model.controls.exposure.upperBound { exposureStrip }
                         else if model.controls.scale.bounds.upperBound > model.controls.scale.bounds.lowerBound {
                             ZoomStrip(model: model)
                         }
@@ -221,7 +287,7 @@ struct CameraView: View {
             }
         }
         .clipped()
-        .aspectRatio(3.0 / 4.0, contentMode: .fit)
+        .aspectRatio(model.geometry.ratio, contentMode: .fit)
         .background {
             GeometryReader { proxy in
                 Color.clear.onChange(of: proxy.size, initial: true) { _, size in model.viewport = size }
@@ -237,10 +303,14 @@ struct CameraView: View {
     private var overlays: some View {
         ZStack(alignment: .topTrailing) {
             Color.clear
+            if model.preferences.level && !model.testing {
+                CameraLevel(orientation: model.orientation)
+            }
             if model.grid && model.target == nil { ThirdsGrid().allowsHitTesting(false) }
             if model.mode == .guide { GuideOverlay(model: model) }
             if model.coaching || model.diagnostics { CompositionOverlay(model: model) }
             ViewfinderGestures(model: model) { point in
+                guard model.controls.canMeterOrFocus else { return }
                 focusPoint = point
                 focusID += 1
                 model.focus(at: point)
@@ -264,7 +334,7 @@ struct CameraView: View {
             Button(String(format: "%+.1f EV", model.controls.bias)) { model.expose(0) }
                 .font(.caption.monospacedDigit().bold()).frame(width: 58)
                 .accessibilityLabel("Reset exposure compensation")
-            Slider(value: Binding(get: { model.controls.bias }, set: model.expose),
+            Slider(value: Binding(get: { model.pendingBias ?? model.controls.bias }, set: model.expose),
                    in: model.controls.exposure, step: 0.1)
                 .accessibilityLabel("Exposure compensation")
             Button { exposureOpen = false } label: {
@@ -283,6 +353,10 @@ struct CameraView: View {
             else if let hint = model.hint { Text(hint) }
             else if model.countdown != nil { Text("Tap shutter to cancel") }
             else if model.analysisFailed { Text("Analysis unavailable") }
+            else if model.settingPending { Text("Checking camera…") }
+            else if let proposal = model.suggestion, !exposureOpen {
+                CapturePrompt(proposal: proposal, model: model)
+            }
             else if model.mode == .guide { GuidePanel(model: model) }
             else if model.coaching { CoachVerdict(model: model) }
             else { Color.clear.frame(height: 1) }
@@ -292,12 +366,15 @@ struct CameraView: View {
         .multilineTextAlignment(.center)
         .padding(.horizontal, 12)
         .frame(height: model.mode == .guide ? 68 : 52)
+        .sensoryFeedback(.impact(weight: .light), trigger: model.ready) { _, ready in ready && model.preferences.haptics }
     }
 
     private var controls: some View {
-        HStack {
-            Button { showRecent = true } label: {
-                if let recent = model.recent {
+        rail {
+            Button {
+                if model.recent == nil { picking = true } else { model.openRecent() }
+            } label: {
+                if let recent = model.recent?.thumbnail {
                     Image(decorative: recent, scale: 1).resizable().scaledToFill()
                         .frame(width: 46, height: 46).clipShape(RoundedRectangle(cornerRadius: 10))
                 } else {
@@ -306,12 +383,13 @@ struct CameraView: View {
                 }
             }
             .tint(.white)
-            .accessibilityLabel("Last saved photo")
-            .disabled(model.recent == nil || model.busy || model.countdown != nil)
+            .accessibilityLabel(model.recent == nil ? "Choose photo" : "Edit last saved photo")
+            .disabled(model.busy || model.countdown != nil)
             Spacer()
             #if DEBUG
             if model.testing {
-                Button("Open image", systemImage: "photo", action: { importing = true })
+                Button("Open image", systemImage: "photo", action: { reviewingFile = false; importing = true })
+                    .labelStyle(.iconOnly)
                     .font(.subheadline.bold()).buttonStyle(.bordered).buttonBorderShape(.capsule)
                     .disabled(model.busy).frame(height: 76)
             } else { shutter }
@@ -319,20 +397,26 @@ struct CameraView: View {
             shutter
             #endif
             Spacer()
-            Button { exposureOpen.toggle() } label: {
-                VStack(spacing: 2) {
-                    Image(systemName: "plusminus.circle").font(.title2)
-                    if model.controls.bias != 0 {
-                        Text(String(format: "%+.1f", model.controls.bias)).font(.caption2.monospacedDigit())
-                    }
-                }.frame(width: 46, height: 46)
-            }
-            .tint(exposureOpen || model.controls.bias != 0 ? Color.signal : .white)
-            .accessibilityLabel("Exposure compensation")
-            .disabled(model.status != .running || model.controls.exposure == 0...0 || model.busy || model.countdown != nil)
+            if model.controls.exposure.lowerBound < model.controls.exposure.upperBound {
+                exposureButton
+            } else { Color.clear.frame(width: 46, height: 46) }
         }
-        .padding(.horizontal, 32)
-        .frame(height: 82)
+        .padding(landscape ? .vertical : .horizontal, landscape ? 16 : 32)
+        .frame(width: landscape ? 90 : nil, height: landscape ? nil : 82)
+    }
+
+    private var exposureButton: some View {
+        Button { exposureOpen.toggle() } label: {
+            VStack(spacing: 2) {
+                Image(systemName: "plusminus.circle").font(.title2)
+                if model.controls.bias != 0 {
+                    Text(String(format: "%+.1f", model.controls.bias)).font(.caption2.monospacedDigit())
+                }
+            }.frame(width: 46, height: 46)
+        }
+        .tint(exposureOpen || model.controls.bias != 0 ? Color.signal : .white)
+        .accessibilityLabel("Exposure compensation")
+        .disabled(model.status != .running || model.busy || model.countdown != nil)
     }
 
     private var shutter: some View {
@@ -349,12 +433,13 @@ struct CameraView: View {
             }.frame(width: 74, height: 74)
         }
         .tint(.white)
-        .disabled(model.busy || model.status != .running || model.zooming)
+        .disabled(!model.canShoot)
+        .opacity(model.canShoot || model.busy ? 1 : 0.55)
         .accessibilityLabel(model.countdown == nil ? "Take photo" : "Cancel timer")
     }
 
     private var modes: some View {
-        HStack(spacing: 0) {
+        rail {
             ForEach(CameraMode.allCases, id: \.self) { mode($0) }
         }
         .padding(.vertical, 4)
@@ -367,7 +452,7 @@ struct CameraView: View {
         } label: {
             Text(value.rawValue.uppercased()).font(.caption.weight(.semibold)).tracking(1.8)
                 .foregroundStyle(model.mode == value ? Color.signal : .white.opacity(0.65))
-                .frame(width: 100, height: 44)
+                .frame(width: landscape ? 76 : 96, height: landscape ? 62 : 44)
                 .background {
                     if model.mode == value { Capsule().fill(.white.opacity(0.08)).padding(.vertical, 5) }
                 }

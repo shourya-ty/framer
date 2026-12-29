@@ -2,7 +2,7 @@
 
 Follow one tap through the capture path, then follow one frame through the coaching path. They share a camera but have different latency, quality and ownership requirements. The [README](../README.md) covers setup, commands and the device checklist.
 
-The sections below follow the development history. Start with [Stage 4](#stage-4--guided-photography) for the current modes, guidance, evaluation and model experiment. Earlier sections describe the behavior of each historical build.
+The sections below follow the development history. Start with [Stage 7](#stage-7--everyday-camera) for current camera behavior, [Stage 6.5](#stage-65--creative-intelligence-and-editing-refinement) for creative review and the matched evaluation, [Stage 6](#stage-6--intelligent-photo-review-and-editing) for review and export, [Stage 5](#stage-5--intelligent-capture) for camera settings or [Stage 4](#stage-4--guided-photography) for framing and the model experiment. Earlier sections describe the behavior of each historical build.
 
 ## Stage 1 — Capture
 
@@ -410,4 +410,259 @@ Better semantic reasoning is likely necessary to judge whether a prop or a refle
 
 All 90 simulator tests passed with Swift 6 and Xcode 27.3 on the iPhone 18 Pro simulator, including all 73 prior tests with the mode rename. Both a signed iPhone Debug build and an unsigned Release build succeeded. The Debug signature verified locally. The simulator gave the sailboat and blue pattern the same rounded −0.92 aesthetic score. The simulator defaults to the rules-only path and retains the opt-in diagnostic launch argument in the README. Supported physical devices still use Vision aesthetics. Both simulator fixtures showed one reference with the default fallback.
 
-Use the [physical field check](../README.md#stage-4-photographic-field-check) to evaluate real paired captures, lens handoffs, zoom accuracy, heat, focus, shutter lag, false readiness, direction clarity and whether people keep more photographs. No live Stage 4 device trial has been performed here.
+Use the [physical field check](../README.md#stage-4-photographic-field-check) to evaluate real paired captures, lens handoffs, zoom accuracy, heat, focus, shutter lag, false readiness, direction clarity and whether people keep more photographs. The user subsequently tested Stage 4 on an iPhone and found the framing guidance significantly more useful. Detailed field measurements remain open.
+
+## Stage 5 — Intelligent capture
+
+The user found Guide useful in a physical iPhone trial. Its discovery algorithm, reference registration and sequence of framing directions stay in place. This stage adds one optional decision once the intended view lines up. Coach can make the same decision about the view being composed. Photo retains its ordinary camera controls and skips analysis.
+
+### Camera audit and hardware limits
+
+The audit covered the existing camera actor, controls, photo delegate, view model, evaluator, guidance state and views. The APIs below were checked against Apple's documentation and the iPhoneOS 27.3 SDK headers `AVCaptureDevice.h` and `AVCapturePhotoOutput.h`. Deployment remains iOS 17.
+
+| Area | Existing behavior and Stage 5 decisions |
+| --- | --- |
+| Exposure and metering | The camera starts with system exposure behavior. A tap uses a supported [metering point](https://developer.apple.com/documentation/avfoundation/avcapturedevice/exposurepointofinterest) with continuous AE. The EV slider previously displayed the request immediately. It now separates the pending slider position from confirmed bias. A suggestion uses the active bounds and requires continuous AE. Zero compensation leaves scene metering in charge. |
+| Focus and locks | Tapping continues to set one-shot autofocus and metering where supported. A suggested focus action uses [continuous focus at a point](https://developer.apple.com/documentation/avfoundation/avcapturedevice/focuspointofinterest) without changing the metering point. The preview layer converts between visible and device coordinates. A Coach lock tracks a rectangle only. A configuration lock gives the actor permission to write settings. Neither operation locks the image's focus or exposure. |
+| Device and format | [DeviceSnapshot](../Framer/Camera/CameraControls.swift) records the active constituent, [ISO limits](https://developer.apple.com/documentation/avfoundation/avcapturedevice/format/miniso), [duration limits](https://developer.apple.com/documentation/avfoundation/avcapturedevice/format/maxexposureduration), current readings, AE/AF and white-balance capabilities, supported locks and photo dimensions for the active format. The [minimum focus distance](https://developer.apple.com/documentation/avfoundation/avcapturedevice/minimumfocusdistance) is a hardware limit in millimeters when available. Neither it nor normalized lens position measures distance to the subject. |
+| Lenses and flash | Continue using the virtual rear device or wide fallback. Recheck reachable zoom against the hardware range and available presets after a constituent change. Manual zoom stays available. The device can select a different lens than expected. The photo output reports flash options and checks the requested mode per shot. Auto or forced flash suppresses EV advice because preview illumination may change. |
+| Still output | The photo preset requests the largest supported dimensions of the active format and [quality priority](https://developer.apple.com/documentation/avfoundation/avcapturephotosettings/photoqualityprioritization). Actual delivered dimensions may be smaller. Review now reads selected ImageIO properties from the original file. The delegate, full original bytes, add-only saving and independent shutter path remain intact. |
+
+### Choosing one adjustment
+
+[PhotoEvaluator](../Framer/Vision/PhotoEvaluator.swift) uses the existing upright snapshot on its own actor. It shares the 64 × 64 grid with the existing analysis and reuses Coach's full-view metrics. Guide computes capture evidence only on aligned observations. The camera actor supplies a current device snapshot. There is no new stream or inference model. The 4 Hz input cap, 640-pixel long edge, adaptive planning budget and generation checks remain.
+
+[CaptureAdvice](../Framer/Composition/CaptureAdvice.swift) uses relative brightness, edge energy, contrast, shadow and highlight fractions, channel saturation and a red-minus-blue color summary. These are preview proxies. A white surface can look clipped and a low-texture face can look soft. The engine has no direct sensor saturation measurement or sharpness guarantee. It returns wait, keep with a reason, or an offer with evidence, camera state, expected benefit and tradeoff.
+
+- **Protect bright detail.** In the upper half, 8–54% of samples must be nearly white. Require nearby bright tones or a contiguous white band extending down from the top. Require contrast, a usable lower half, limited deep shadows and no detected face. Try −0.3 EV, or −0.5 EV for larger areas. The wording avoids claiming that this area is sky or that lost detail can be recovered.
+- **Brighten the face.** Require one primary face occupying over 1.8% of the image with visible detail, mean tone 0.105–0.30 and a gap of more than 0.23 below the frame mean. Check bright and saturated areas before suggesting +0.4 EV. Global bias also brightens the background. If both ends are at risk, favor the existing exposure.
+- **Focus on the face.** If exposure does not take priority, look for one clear, inset face larger than 2.5% of the frame. Its detail must be appreciably lower than a detailed background. Require a continuous AF point outside the face and more than 0.22 normalized units away. A user's focus tap takes precedence. The point is applied once and verified by reading the device. Only the photographer can verify the face looks sharp.
+- **Keep the current settings.** Protect strong views, intentional light and shadow ideas, existing manual bias and low-light auto processing. Bias suggestions are clipped to the reported range and dropped below a useful 0.2 EV change. The low-light guard uses mean tone below 0.25, live duration over 40 ms or ISO above 1250 as conservative reasons to refrain from changing EV. These values are heuristics. The optional Coach explanation and diagnostics can show the keep reason. Guide simply shows readiness.
+
+The existing sensor signature gate defers work during substantial changes across the scene. On otherwise steady samples a center shift above 0.055 or overlap below 0.52 suggests possible subject movement or inconsistent detection. Wait for fresh agreement. This cannot distinguish every pan from object motion or identify a sport, speed or intentional motion blur. No motion permission or new sensor stream is needed.
+
+### Reversible controls and stale results
+
+Two compatible assessments are needed to present an adjustment. A changed direction, inconsistent brightness, newly moving subject, missing face, changed lens, unstable camera or unsupported operation can withhold it. A tap on the explanation gives the reason and downside. Apply or Focus is explicit consent to change the live camera. The preview shows what the camera actually does. Undo restores the previous setting if the original lens, value and capability still match. Dismissing keeps the current settings. The user can shoot throughout. Applied settings can persist into later shots.
+
+[CameraService](../Framer/Camera/CameraService.swift) checks session state, request order, generation and hardware limits on its serial executor. It holds [the device configuration lock](https://developer.apple.com/documentation/avfoundation/avcapturedevice/lockforconfiguration%28%29) only for validation and configuration. The [bias completion](https://developer.apple.com/documentation/avfoundation/avcapturedevice/setexposuretargetbias%28_%3Acompletionhandler%3A%29) is awaited outside the lock with a two-second timeout. New requests supersede pending ones. Readback, including the failure path, supplies the displayed state. The slider thumb may track a pending drag. After a change, stale assessment work is cancelled and Guide requires fresh confirmation against the same pixels. It can request reacquisition if the brightness or scene changes too much. There is no periodic hardware correction.
+
+### Why some controls remain automatic
+
+[Apple's manual exposure documentation](https://developer.apple.com/documentation/avfoundation/avcapturedevice/setexposuremodecustom%28duration%3Aiso%3Acompletionhandler%3A%29) explains that still processing can override preview exposure duration and ISO for fusion. Guaranteeing custom or locked values requires speed priority. A shorter exposure could reduce blur in action but raise noise or require more light. A longer exposure might help a stationary scene and make handheld blur worse. The sampled motion evidence does not justify giving up quality-prioritized processing. Framer reads these values and leaves shutter speed, ISO and hardware locks alone.
+
+A warm sunset, cool facade or mixed indoor lighting cannot be reliably separated from an unwanted cast using mean colors. The camera snapshot reads [white-balance gains](https://developer.apple.com/documentation/avfoundation/avcapturedevice/devicewhitebalancegains) and converts them to a diagnostic estimate only when each is finite and within 1 through the device maximum. Color alone never triggers an adjustment. Framer never locks or writes gains, so automatic white balance remains in control.
+
+### Verification and photographic evidence
+
+- Xcode 27.3 built and passed **105 tests** on the iPhone 18 Pro simulator, including all 90 previous tests. The additional tests cover capability bounds, conflicting evidence, light and color intent, focus precedence, movement, stale offers, readback and reversal validation, lens reach, Guide persistence, evaluator gating and encoded metadata. A signed iPhone Debug build passed local signature verification. The unsigned device Release build succeeded. The simulator showed the original sailboat Guide reference.
+- On the same 44 Mac files, all 19 Guide proposals, direction sequences and simulated endpoints matched Stage 4. The settings-only diagnostic measured a **2.14 ms median** (2.03–4.06 ms) for evidence including the scene measurement and one decision on an already rendered grid. This unoptimized Mac run excludes initial Vision, planning, device calls, temporal confirmation and UI. Coach reuses a measurement in the app. These timings cannot predict iPhone latency.
+- The isolated pass assumes continuous AF/AE, centered focus, zero compensation, ±2 EV and flash off. It produced one possible −0.3 EV adjustment, on the first street image. Inspecting that scene showed a broad white opening between buildings and a midtone road. The second street retained its darker subject. No settings change was suggested on the remaining examples, including snow, the waterfront and the two portraits. The sample lacks representative backlit faces and live motion. The positive face and focus cases use controlled test grids. A low prompt count could mean missed opportunities.
+- [StillMetadata](../Framer/Models/StillMetadata.swift) reads dimensions and available EXIF ISO, duration, bias, focal length, flash and white-balance mode. Review compares reported bias with the pre-shot readback within 0.06 EV. Missing tags stay unknown. A matching bias cannot establish how every exposure in a processed image was made. The existing waterfront file reported 3888 × 2592, ISO 100, 4 ms, zero bias and 25 mm. Passing this same file twice verified the pair workflow as a duplicate control only.
+- No matched real iPhone auto/adjusted files were supplied. The [Stage 5 field checklist](../README.md#stage-5-capture-field-check) covers the comparison still needed. Run `Tools/analyze --capture-pair automatic.heic adjusted.heic` on explicit local originals. Inspect the sheet and full files for lost face or sky detail, noise, blur and mood before reading metadata. Check whether auto looked better, whether the advice arrived in time and whether focus or exposure remained stable. No live buffers are stored or uploaded.
+
+## Stage 6 — Intelligent photo review and editing
+
+### Ownership and responsiveness
+
+The shutter passes the presence of a pinned Guide shot and its idea into [ReviewPhoto](../Framer/Camera/PhotoCapture.swift). The active camera reading supplies exposure compensation. No video pixels, viewing rectangles or tracking patches enter the editor. Review owns an immutable copy-on-write Data value, a unique identity, the original file tags and an upright ImageIO thumbnail capped at 2048 pixels. Every mode uses the same review path. Photo still skips live analysis.
+
+[PhotoReviewView](../Framer/Views/PhotoReviewView.swift) shows that image immediately and leaves Retake and Save Original independent of the evaluation. The camera stops while review owns the screen. A utility task on a separate actor checks the still. A per-review renderer can respond to sliders without waiting for the suggestion. Its only cached source is an upright preview capped at 1440 pixels. SwiftUI cancels superseded work and ties the view to the shot ID. [PhotoEditor](../Framer/ViewModels/PhotoEditor.swift) checks the ID, recipe and cancellation before publishing a render. A failed render falls back to the original and disables export of that recipe. A framework call already in progress may finish after cancellation. Retake never waits for it. Only a requested save makes the screen busy. A permission denial or export error leaves review available for a retry.
+
+### What merits a suggestion
+
+[EditAdvisor](../Framer/Editing/EditAdvisor.swift) uses up to 640 pixels on the long edge. It runs the existing Vision subject and horizon requests on the upright still, maps the entire image, and reuses the composition assessment with live discovery disabled. A 64 × 64 grid provides luminance percentiles, bright-area coverage, channel saturation, average channel spread and overall color bias. These complement subject brightness and contrast, edge placement, quiet area, framing risk and technique evidence. They are display-referred estimates. A bright white surface can look clipped and a dark face box can include hair, clothing or background.
+
+The engine leaves strong photographs, featureless scenes, utility classifications and large tonal extremes alone. Examples of conservative stops include mean luminance outside 0.25–0.75, standard deviation at least 0.285, a very quiet frame, or dark and bright tails together. A compensation magnitude of at least 0.08 EV protects a deliberate exposure or accepted capture decision. A pinned shot blocks automatic reframing and monochrome. Guide studies of light, shadow, contrast, minimal space or color suppress suggestions completely. Manual edits remain available.
+
+| Idea | Evidence and test on the rendered result |
+| --- | --- |
+| Soft portrait | A detected, textured face must occupy over 1.8% of the picture and sit at least 0.12 below the overall brightness. Lift shadows according to the gap and optionally ease highlights. The measured face must brighten by 0.016–0.07 with limited change in overall chroma. This is a global curve. There is no skin mask. |
+| Balanced light | Broad bright regions and useful remaining tonal range justify a small highlight reduction and shadow lift. Both the fifth and 95th percentiles must move inward, retaining over 84% of the contrast with little change to the color bias. No clipped information can be reconstructed. |
+| Natural contrast | A textured, narrow tonal range with limited color bias can support more contrast and occasionally up to +0.20 EV. Both local and overall contrast must increase. Reject a contrast jump of 35% or more. |
+| Quieter edge or level horizon | A conservative one-eighth trim must already satisfy the original composition checks, then reduce border energy and improve balance on the rendered crop. A 1.4–3.5° horizon correction needs confidence above 0.87 and dominant horizontal edges. Re-run Vision and require residual tilt under 0.65°. Both routes require margins, successful requests and no loss in subject count. Neither is offered for a detected face or pinned Guide shot. |
+| Black and white | Only consider it alongside a tonal idea in a textured scene with moderate chroma and little evidence of a color accent. Start from that image’s tonal recipe. The output must visibly lose color and retain at least 92% of the original contrast. |
+
+At most three proposed recipes are rendered from the same source. Framer remeasures each result, reusing subject locations only when geometry is unchanged. It checks clipping, contrast, average brightness, saturation and framing risk. On supported devices the original and each candidate can also receive a Vision aesthetics score. If the first request is unavailable the remainder use measurements alone. A drop greater than 0.12 can veto an edit. A paired score change contributes at most ±0.005 to a measured gain. No score increase can replace the idea-specific test. The best surviving color or geometry edit can have one distinct monochrome alternative. Zero survivors is a normal result.
+
+### Recipes, pixels and saving
+
+[EditRecipe](../Framer/Editing/EditRecipe.swift) stores finite, bounded deviations from the source. A drag records one history entry. There are up to 40 undo steps. Reset and applying a suggested recipe are undoable, and a new edit clears redo. Previewing an idea only changes the temporary display. Cancel restores the previous recipe. Holding the image or toggling compare displays the original. The history lasts for this review only.
+
+[PhotoRenderer](../Framer/Editing/PhotoRenderer.swift) shares one Core Image context with intermediate caching disabled. For export, ImageIO decodes the original at source resolution once per export. The graph applies the EXIF orientation, rotates about the upright center and fits the largest same-aspect rectangle inside the rotation. For width w, height h, absolute sine s and cosine c the scale is `min(w/(wc + hs), h/(hc + ws))`. The four crop insets use percentages of that rectangle from the top left. The renderer flips the vertical origin for Core Image, rounds to pixel boundaries and translates the result to zero. A crop changes the aspect ratio. Straightening loses some edge pixels. Neither operation stretches the image back to the starting dimensions.
+
+Exposure, temperature and tint, a five-point tone curve, vibrance and saturation are conditional stages. Positive tint goes toward magenta. The curve controls black point, shadows, contrast and highlights. There is no automatic white balance correction, sharpening, vignette, local retouching or generated detail. Manual extremes can still clip color or exaggerate noise.
+
+JPEG, HEIC, HEIF and PNG are eligible for editing. Other decodable previews retain original-only saving. The app requests an SDR representation for review and editing. Wide-gamut RGB sources render into Display P3 and other sources into sRGB. Output is an upright 8-bit JPEG at 0.96 quality. This is a lossy conversion. Apple's [HDR workflow](https://developer.apple.com/videos/play/wwdc2024/10177/) describes the separate SDR and HDR renditions needed to construct a new gain map. An old map may no longer describe the edited tones or crop. Framer leaves gain maps, depth and other auxiliary images with the original. True HDR editing and export are deferred.
+
+The export keeps available capture dates, camera and lens information, exposure, focal length, flash and white balance. Dimensions are rewritten and orientation is upright. Maker notes, location, original thumbnails and arbitrary metadata are excluded. The save dialog explains the tradeoff. Save Original submits the captured bytes directly. Save Both creates two distinct assets in a single add-only Photos change. Save Edited submits only the JPEG and releases the unsaved source on leaving review. Framer never requests library browsing access. The recent preview comes from the saved copy when an edit is included.
+
+### Rendered comparisons and limits
+
+`Tools/analyze --edits` ran on the previous 44 local files and eight additional Mac desktop thumbnails including Catalina Sunset, Catalina Silhouette and Big Sur night scenes. These include graphics, small fixtures and previously seen tuning images. The run used no live Guide or exposure history. Thirty originals rated strong. Five candidates were rendered on four inputs. Three inputs received an idea, one with a second interpretation. The other 49 retained the original, including a grass texture whose candidate failed the checks. A low offer count can also mean useful edits were missed.
+
+| Reviewed image | Visual judgment |
+| --- | --- |
+| Second street, 640 × 480 | Easing the highlights slightly softened the pavement glare. The distant white sky stayed white. The monochrome alternative made the cars and lines of the buildings easier to read together, at the cost of the small patches of color. I preferred monochrome for the shapes. The color edit alone was a marginal change. |
+| Playroom, 2800 × 1908 | Folds in the dark chair were easier to see and the bright blinds stayed restrained. The red shelving, blue chair and warm room light remained recognizable in the full JPEG. The crowded background still competed with the toys. The tonal edit helped a little. |
+| Brick, 512 × 512 | Slightly darker brick faces gave the mortar lines more separation. The original already conveyed the rhythm. The change was optional. |
+| Portrait, night, silhouettes and open views | The astronaut portrait kept its existing skin color and surrounding context. The red and blue night foliage stayed dark, and the Catalina sunset kept a dark foreground against the warm horizon. No extra contrast or cropping was proposed for the already strong shoreline, mountains and open horizon. These examples do not establish skin-tone accuracy on a backlit person. |
+
+On the M5 Pro, the unoptimized review pass took **27.9 ms median** over 52 inputs (17.8–163.4 ms), starting after thumbnail decoding. The four full JPEG exports took 3.3–72.6 ms excluding Photos. Mean absolute RGB differences between the preview and the decoded export on the small grid were 0.00038–0.00405 on a 0–1 scale. This is a rough consistency check. It cannot establish preservation of fine detail, HDR appearance or photographic preference.
+
+Xcode 27.3 passed **122 simulator tests** including the previous 105, an unsigned device Release build and local signature verification of the signed device Debug build. Tests include all eight EXIF orientations, asymmetric cropping, scaled preview and full export, P3, a generated HDR gain map, invalid and unsupported inputs, resource separation, recipe bounds, history, cancellation, stale results, adaptive rendering and preservation of intentional scenes. The 44-file Guide replay matched Stage 5 decisions, sequences and endpoints. Simulator checks showed the recommendation and adjustment panels. There was no new physical iPhone run. Use the [review checklist](../README.md#stage-6-review-field-check) for real add-only saves, skin tones, HEIC/HDR viewing, large-file memory use, latency and photographic value.
+
+## Stage 6.5 — Creative intelligence and editing refinement
+
+### Baseline and diagnosis
+
+The baseline was a private copy of the working sources, tools, tests and documentation taken before the changes. Git HEAD was still Stage 4. The old tool reproduced all three previous primary recommendations and the single monochrome alternative. The comparison used the same 52 files, in order, with checksums verified before the final run. Thirty strong originals never reached a recipe. In total 48 files produced zero proposals. Only five candidate renders were evaluated across the remaining four files. This put the largest constraint on generation. The aesthetic score could influence a strong verdict, but rejection of rendered candidates could explain only a small part of the low coverage.
+
+Stage 6 required a tonal suggestion before offering black and white. Face detection excluded all other treatments. A trim required a successful prior composition check, margins on every subject and another test on rendered pixels. A level correction required both strong horizontal edges and no leading technique at all. Those are different problems. A bright, already well-lit portrait needs no lift. A visibly tilted edge can also be perspective. Reducing every threshold would create risk without adding a useful artistic choice.
+
+### Two paths through Review
+
+[EditAdvisor](../Framer/Editing/EditAdvisor.swift) still owns corrections. It accepts a second route for a shaded face with confidence above 0.85, local energy above 0.028, scene-to-face brightness gap above 0.20 and measured subject contrast above 0.18. The original rendered face gain and color limits still apply. The common precheck for geometry allows 5.5% margin. Trim still has to retain subjects and measured relationships. A placement-only technique can coexist with a horizon correction that passes the residual angle test. Compensation of magnitude 0.025 EV or greater blocks automatic corrections. No automatic color cast removal is attempted.
+
+[StyleAdvisor](../Framer/Editing/StyleAdvisor.swift) uses the same upright 640-pixel source and original assessment. It measures color coverage and strong channel spread, red versus blue balance, separation of populated hue bins, upper versus lower brightness and the earlier subject and structural evidence. These are proxies. A dominant hue does not reveal the color of the illuminant.
+
+| Direction | How the recipe changes |
+| --- | --- |
+| Natural | Use the measured shade, upper percentiles and tonal spread to open darker areas gently. Skip for deliberate exposure and silhouette evidence. |
+| Cinematic | Use a soft highlight shoulder and contrast scaled to existing depth. Reduce the effect on faces and avoid a shadow lift on silhouettes. |
+| Film | Compress highlights and reduce saturation according to existing chroma. Limit warmth shifts on faces and pronounced casts. No added grain. |
+| Moody | Lower dark midtones where the dark tail leaves room. Avoid faces, large dark tails and manual exposure decisions. |
+| Vibrant | Use vibrance with a smaller saturation change. Reduce strength as intense colors occupy more of the frame. Exclude faces and silhouettes. |
+| Monochrome | Require tonal edges or geometry and protect important color relationships. A supported tonal fix can seed the mapping. The style can also stand alone. Pinned Guide shots always retain color. |
+
+The renderer tests up to three corrections and six creative candidates sequentially. Checks cover new near-white channels and clipped shadows, highlight edges, deep-shadow lift, local contrast, subject visibility, face brightness, compensation and color change. The average absolute RGB difference on the 64-square grid must reach 0.009 against the original and 0.014 against preceding comparable treatments. Aesthetic support can shift creative ranking by at most 0.04 for the first two plausible surviving styles. A lower score alone cannot veto them. A correction takes priority. Otherwise a promising photograph with a fit of at least 0.69 can receive one creative suggestion if there is no utility flag or deliberate exposure. Strong originals can have optional styles without a recommendation.
+
+[PhotoReviewView](../Framer/Views/PhotoReviewView.swift) starts on Original. A star marks the one primary suggestion. Up to two additional options appear first. The ellipsis exposes the remaining distinct choices. Thumbnail tasks render only as needed from a shared 168-pixel source for that shot. Their identity includes the recipe and shot ID. Changes to the selection use the existing separate 1440-pixel renderer. Retake cancels work and starts a fresh editor. A running framework call can finish before cancellation takes effect.
+
+[EditRecipe](../Framer/Editing/EditRecipe.swift) stores a treatment, strength and absolute manual overrides, including an explicit zero. Strength interpolates each treatment parameter toward its neutral value, including crop insets and angle. This avoids blending two differently framed images. At 0% with no overrides the renderer returns the original. At 100% the full recipe applies. A manually set parameter wins at every strength. Selecting a different treatment restores full strength and keeps overrides. Original and Reset clear both layers. Undo and redo include selection, intensity and manual changes. Tapping a thumbnail commits one history step. Preview remains temporary until Apply.
+
+### Capture decisions
+
+[CaptureAdvice](../Framer/Composition/CaptureAdvice.swift) counts tones above 0.90 to check headroom and measures the concentration of near-white samples in upper 8 × 8 patches. A moderate face deficit can justify +0.2 EV. The larger +0.4 EV still requires a darker face, larger gap and more headroom. An upper patch covering at least 65% of its cell with neighboring tonal evidence can justify −0.2 EV when the clipped fraction is below the old 8% threshold. Existing foreground and subject checks still apply. A very confident face with substantially less detail than the background can qualify for a focus move from 0.17 frame units away. Dim conditions require stronger focus evidence. User taps take precedence.
+
+The paired 44-file capture evaluation still produced only −0.3 EV on the first street. Only seven inputs had even 2.5% near-white upper samples. The second street had a dark salient region at 0.261, below the 0.28 protection threshold. Lowering global exposure there could hide the car. High-key backgrounds, a strong facade and maps offer poor evidence for new EV prompts. The controlled tests exercise moderate backlighting, an upper patch, manual exposure and off-point focus. No new automatic ISO, shutter, focus or white-balance writes were added. Motion, flash uncertainty, high ISO and slow exposures still favor waiting or leaving exposure alone.
+
+### Matched evaluation
+
+To repeat locally, retain the private Stage 6 source copy and its generated output folder. Pass the exact same inputs in the same order to both commands. The comparison checks names and positions. Verify file contents independently when replacing the dataset.
+
+```sh
+.build/stage6-baseline/Tools/analyze --edits first.jpg second.heic > .build/previous-review.log
+Tools/analyze --compare-edits .build/previous-review.log first.jpg second.heic
+```
+
+Each numbered review sheet shows the input, old primary JPEG or original, new primary preview or original, optional treatments and rejected renders. Labels include settings and reasons. The separate numbered sheet pairs each new primary preview with its decoded export. The CLI uses any recorded bias and has no live Guide history. The old CLI assumed zero bias. The files include graphics and small desktop thumbnails alongside photographs, and were used during tuning.
+
+| Measure | Stage 6 replay | Stage 6.5 |
+| --- | ---: | ---: |
+| Images with a primary recommendation | 3 | 5 |
+| Images with any surviving choice | 3 | 46 |
+| Images with more than one choice | 1 | 28 |
+| Candidate recipes evaluated | 5 | 186 |
+| Median review time after decoding | 27.6 ms | 65.1 ms |
+| Range | 14.8–111.0 ms | 15.2–162.0 ms |
+| Maximum resident size for the complete Mac command | 459.0 MiB | 608.6 MiB |
+| Median capture evidence and decision | 2.14 ms | 2.41 ms |
+
+The same three fixes survived. The two new primary ideas were Cinematic on the warm plant still and the sunset. Twenty-seven of 30 strong pictures had optional treatments, none promoted. Of 186 evaluated candidates, 92 survived. Forty-two were too close to the original and 35 were too close to a higher-ranked option. Other reasons included clipping, excessive color change and deep-shadow lift. There were still no positive face lift, trim or level recommendations on this set. Controlled cases cannot establish how often they will help real photographers.
+
+- On the street with cars, monochrome separated the rooflines and reflections well. The old and new primary color versions were essentially the same. Vibrant exaggerated small patches of color without helping the bright sky. The new checks rejected it.
+- The plant still retained the warm room light while softening the yellow cloth and giving the branches more separation. Moody was close enough to omit. In the playroom, the original shadow adjustment remained useful. Monochrome removed some of the distracting color but also lost the relationship between the toys and shelves.
+- The sunset kept the dark foreground. The new highlight treatment made a subtle difference around the warm band. I would keep the original as well. Early Vibrant renders overemphasized blue in the sunset and mountain sky. This led to lower vibrance and saturation bounds and a separate silhouette guard.
+- The astronaut portrait stayed unchanged. A small contrast change barely differed from the source. The facade kept its original geometry, and the cooler monochrome study of the open rocky horizon was a plausible alternative. The uncluttered blurred clock and very dark colored foliage were left alone. Night launch imagery benefited more from restrained color than the initially rejected intense blue.
+- These are visual judgments about local renders. Cars appear in streets, and the set has limited human portraits, skin tones, bright backlighting and real camera motion. The additional choices require field review for usefulness and visual redundancy.
+
+The timings are unoptimized M5 Pro measurements, including Vision and rendered assessment. The capture timing starts with a grid. The memory readings are from `/usr/bin/time -l` on already compiled, separate 52-input `--edits` runs. They include framework caches, file processing, comparison sheets and JPEG exports. The commands produced different numbers of exports. These figures cannot isolate review memory or predict iPhone peaks. Five new full-source exports took 3.4–71.9 ms. Mean absolute RGB differences between preview and decoded export ranged from 0.00038 to 0.00405. This coarse check cannot verify fine detail or color accuracy.
+
+### Export investigation and verification
+
+The installed iOS SDK exposes Core Image HEIF, HEIF10 and paired HDR image output. A native Mac probe encoded the same 512 × 512 P3 sample twice. The SDR HEIF contained no gain map and reported 1.0 headroom. Providing a synthetic two-stop brighter companion produced a mapped HEIF reporting 4.0 headroom on expanded decode. This demonstrates encoding and readback only. Apple's [HDR editing guidance](https://developer.apple.com/videos/play/wwdc2024/10177/) describes the need for consistent edited renditions. Framer's current curves, measurements and previews target SDR. Reusing the original gain map after a crop or tonal edit would be unreliable. The app continues to disclose the SDR JPEG conversion and keeps the original bytes available. Further work requires matched HDR edits, metadata checks, display comparison and device memory testing.
+
+All 136 tests passed on the iPhone 18 Pro simulator, including the previous 122. Signed device Debug verification and unsigned Release succeeded. All 44 Guide decisions, direction sequences and simulated endpoints matched Stage 6. No physical phone measurements were taken. Use the [Stage 6.5 field checklist](../README.md#stage-65-creative-field-check) before judging capture responsiveness, real skin tones, display consistency or keeper rate.
+
+## Stage 7 — Everyday camera
+
+### Baseline and boundaries
+
+The working tree included Stages 5–6.5 beyond the Stage 4 Git revision. The unmodified checkout passed 136 tests. A local source snapshot and checksummed list of 52 inputs allowed matched comparisons. The synchronized Xcode targets, personal signing overrides, bundle identifier, Swift 6 isolation and iOS 17 deployment target stayed intact. The implementation uses the iOS 27 SDK with runtime availability checks.
+
+The audit found five portrait dependencies. App.xcconfig declared only portrait, CameraView forced 3:4, preview and photo connections used fixed 90° rotation, Vision assumed a right turn and swapped dimensions, and the slow snapshot independently applied that same turn. The old viewport reset also left a pinned Guide patch available for matching after a turn.
+
+### Geometry from camera to file
+
+[CameraRotation](../Framer/Camera/CameraRotation.swift) reads this window's interface orientation on layout and transitions, including a turn between landscape directions. UIKit handles physical rotation thresholds and orientation lock. Unknown and unsupported readings leave the last valid direction intact. Face-up readings never force a rotation. Upside-down portrait is excluded on iPhone. A locked portrait interface produces portrait shots even when held sideways.
+
+[CameraGeometry](../Framer/Models/CameraGeometry.swift) combines direction, per-camera sensor angles, mirroring and photographic aspect. Landscape right means the port is on the right in interface coordinates. The device orientation enum names the same hold landscape left. The iOS 27 [rotation coordinator](https://developer.apple.com/documentation/avfoundation/avcapturedevice/rotationcoordinator/videorotationanglerelative%28todeviceorientation%3A%29) supplies static angles relative to each requested orientation. This keeps a single orientation policy through rotation lock. On iOS 17–26 the built-in iPhone fallback uses the following clockwise degrees.
+
+| Mount | Portrait | Landscape left | Landscape right |
+| --- | ---: | ---: | ---: |
+| Rear | 90 | 180 | 0 |
+| Conventional front | 90 | 0 | 180 |
+| Portrait-mounted front with sensor compensation support | 0 | 270 | 90 |
+
+Apple describes the [front sensor change and compensation](https://developer.apple.com/videos/play/wwdc2026/341/?time=564). Where supported, Framer disables the optional legacy photo sensor compensation so the camera-specific transform refers to native pixels. Verify the fallback on older iPhones and the new front hardware separately.
+
+- The main actor configures the preview connection. The camera actor applies the frozen shutter geometry to the photo connection immediately before submission. Both check angle and mirroring support. The video data connection is explicitly unmirrored and set to 0° at installation. Apple documents the different [rotation costs and EXIF behavior](https://developer.apple.com/documentation/avfoundation/avcaptureconnection/videorotationangle) of these outputs.
+- Vision reads the native buffer with EXIF orientation. The slow Core Image graph uses that same orientation, including any horizontal reflection after rotation. The visible rect comes from [CoordinateConverter](../Framer/Composition/CoordinateConverter.swift). Horizon uses it as an ROI. Faces and saliency are clipped and filtered against it. The change detector samples only the corresponding portion of the Y plane. The delegate still owns every buffer through return, samples at up to 4 Hz and eagerly renders only a due snapshot capped at 640 pixels. All subsequent regions use top-left visible coordinates. Applying another mirror in the overlay would reverse them.
+- A tap or suggested focus point is scaled into the actual layer bounds. AVFoundation's layer conversion accounts for angle, crop and mirroring. Reading back the current device focus uses the inverse layer conversion. A delayed write checks the analysis generation. Hardware metering and the geometric composition lock remain independent.
+- The fitted viewfinder itself defines the frame. A ratio of 16:9 becomes 9:16 in portrait. Guide still uses equal normalized spans, preserving the selected aspect during a real optical or digital zoom. The same face, group, subject margin, background and light evidence applies to both cameras. The visible image determines pan and tilt. A size-only adjustment, lens handoff or zoom keeps the reference and requires fresh matches. The patch matcher supports translation and scale. A turn, ratio change, mirror change or camera swap clears the patch, skipped proposals, lock and alignment and returns to search. Analysis generations reject old samples even on 180° turns and square frames.
+- The encoded file carries its own orientation. ImageIO applies it once to the full review thumbnail. Review assesses the centered frame and all edits start there. Holding the image shows the full original. A full-resolution export applies file orientation once, then the same centered crop, straightening, manual edge trims and tone graph. The JPEG has upright pixels and orientation 1. Rounding may differ by one pixel. Stabilization, processing and differences between video and still field of view require a real edge comparison.
+
+### Hardware, controls and preferences
+
+[CameraService](../Framer/Camera/CameraService.swift) retains the same serial executor, quality priority, largest supported photo dimensions and independent preview. A switch gates analysis, removes the old lens observer and rebuilds the graph in a configuration transaction. It attempts to restore the previous device on failure. The UI discards stale hardware capabilities, selections and undo state. The service resets supported focus, metering, zoom and bias on installation and after backgrounding. Retake within a session keeps deliberate shooting settings.
+
+On iOS 17.2 and later, [AVCaptureEventInteraction](https://developer.apple.com/documentation/avkit/avcaptureeventinteraction) on a UIKit host forwards the ended phase to the ordinary shutter, including timer cancellation. The interaction is enabled only during eligible live use. The photo readiness coordinator, scene phase, single-shot gate, viewfinder geometry and interruption state govern availability. No volume monitoring or audio-session manipulation is used. On iOS 18 and later, sessions reporting [Camera Control support](https://developer.apple.com/documentation/avfoundation/enhancing-your-app-experience-with-the-camera-control) can install a system zoom slider and controls delegate. The system changes zoom. Framer refreshes capabilities and invalidates analysis without issuing another zoom write. Lock Screen launching and custom extensions are outside this build.
+
+[CameraPreferences](../Framer/Camera/CameraPreferences.swift) encodes one versioned UserDefaults value. Missing or unreadable data restores defaults. Mode buttons affect the current session. The settings picker determines the next launch. Haptics gate the shutter and Guide readiness taps. The optional [level](../Framer/Views/CameraLevel.swift) uses a 10 Hz [accelerometer](https://developer.apple.com/documentation/coremotion/getting-raw-accelerometer-events) only while displayed. It suppresses readings far from 1 g, close to face-up or beyond 25° and smooths small changes. Translation can still affect it. Vision's separate horizon evidence continues to govern Coach. Photo skips Vision.
+
+### One outstanding file
+
+[CameraViewModel](../Framer/ViewModels/CameraViewModel.swift) freezes the current intent, frame, flash and behavior when the timer fires or an immediate shutter is accepted. The photo delegate waits for AVFoundation's terminal callback. One request can be outstanding through automatic saving. A second shutter cannot overwrite an unsaved file.
+
+| Path | Work and recovery |
+| --- | --- |
+| Review | Stop the session and open the shot without committing anything. An original save remains possible even if preview decoding fails. |
+| Quick Capture | Keep the live preview running and send the original to Photos. Skip the 2048-pixel review decode and all review inference. On failure retain the file, stop capture and open recovery in Review. |
+| Save and Review | Decode and save concurrently. The user can inspect the shot as soon as decoding finishes. Block dismissal and another write until both operations settle. Success makes the original ineligible for another original or both request. |
+| Import or recent | Mark the source as existing. Only export a separate edited or framed copy. Dismissing the editor never writes to Photos. |
+
+[PhotoLibraryWriter](../Framer/Camera/PhotoCapture.swift) serializes full-source rendering and add-only transactions off the main actor. Original data goes straight into the creation request. Both resources use a single Photos transaction with two assets. Only success updates the last file and its 128-pixel thumbnail. Thumbnail failure after commit cannot trigger a second write. Denial or write failure leaves the previous thumbnail, original data and retry route intact. Recovery is in memory. Process termination can lose an unsaved capture.
+
+The native [Photos picker](https://developer.apple.com/documentation/photokit/bringing-photos-picker-to-your-swiftui-app) requests one current image representation. No read permission, asset enumeration or custom gallery is needed. A cancellable transfer and request identifier discard outdated iCloud downloads and decode results. ImageIO validates the type and decodes a capped upright preview. An import does not inherit live geometry. JPEG, HEIF/HEIC and PNG stills use the same P3-aware editing workflow. Only the original preserves HDR, original format and all metadata. Saving a rendered copy always produces an SDR JPEG.
+
+### Performance investigation
+
+The earlier 27.6 and 65.1 ms review medians and 459.0 and 608.6 MiB command peaks were historical Mac runs. To isolate the added work, separate unoptimized Mac processes ran the same 52 inputs through thumbnail decoding, corrections and creative assessment. The assessment columns exclude thumbnail decode. Peak RSS covers each whole process.
+
+| Stage 6.5 probe | Median time | Candidate renders evaluated | Aesthetic score calls | Peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| Decode only | 6.14 ms | 0 | 0 | 136.8 MiB |
+| Corrections | 41.31 ms | 4 | 55 | 205.6 MiB |
+| Corrections and creative choices | 90.58 ms | 186 | 133 | 194.9 MiB |
+
+Creative choices add real renders, color grids, clipping and contrast tests, comparison against other candidates and up to two extra scores per picture. Median time inside aesthetic scoring rose from 4.79 to 13.46 ms per image in the probes. The two assessment-only peaks were close. The earlier large RSS increase could not be attributed to style analysis alone. Full commands additionally render previews, encode full-source JPEGs, decode exports and draw sheets. Input mix, allocator behavior, Vision, graphics resources and system load affect these peaks.
+
+Stage 7 reuses accepted correction grids, compares colors directly by index and scopes temporary render resources to each candidate. It keeps the shared thread-safe editor context, disables intermediate caching, creates the live rendering context on demand and scopes full-source rendering to the explicit export. The editor still uses the 2048/1440/640/168 pixel limits for review, interaction, assessment and thumbnails. A single recent encoded asset replaces the previous one. A very large compressed import plus the full rendering graph can still create memory pressure.
+
+Two interleaved pairs of already compiled, unoptimized `--edits` runs used identical files in identical order. Each entry gives median review time and peak RSS of the whole command, including export.
+
+| Pair | Stage 6.5 snapshot | Stage 7 |
+| --- | --- | --- |
+| 1 | 64.8 ms · 339.4 MiB | 63.5 ms · 318.0 MiB |
+| 2 | 65.0 ms · 443.9 MiB | 62.65 ms · 326.5 MiB |
+
+All 52 primary decisions and ordered options matched. Timing differences are small and memory varied between runs. These observations do not establish an iPhone speedup or a guaranteed memory saving. Reproduce with the same private input list, compile once per version using the sources in Tools/analyze, and run each binary under `/usr/bin/time -l` with `--edits`. Keep output private.
+
+Diagnostics report startup to session availability, request to submission, shot to encoded data, shot to review availability and save time including permissions and thumbnail work. These use monotonic uptime, excluding screen presentation. Live diagnostics also show camera rotation, thermal state raw value, Vision throughput and assessment cost. Debug Review details show the most recent rendered preview latency. Use Instruments for GPU memory, energy, dropped frames and end-to-end latency.
+
+### Verification boundary
+
+Xcode 27.3 passed all 159 tests on the iPhone 18 Pro and iPhone 17e simulators running iOS 27.2. The 23 new tests cover orientation, mirrored pixels, visible subjects and motion, focus scaling, Guide geometry, invalidation, framing and export, settings, imports and capture workflows with an injected writer. Simulator fixtures exercised portrait and both landscape directions, Guide, Coach, Review and adjustments. The signed iPhone Debug build passed codesign verification and the unsigned iPhone Release build succeeded. Original-aspect and portrait Guide replays each matched all 44 earlier decisions, cue sequences and endpoints.
+
+No live device trial was performed. The simulators cannot establish actual EXIF delivery, native focus conversion, button routing, front sensor alignment, flash, Photos authorization and failure behavior, iCloud transfer reliability, older OS behavior or sustained performance. Use the [Stage 7 physical checklist](../README.md#stage-7-field-check) before treating those as verified.

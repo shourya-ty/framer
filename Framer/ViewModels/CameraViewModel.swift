@@ -1,5 +1,6 @@
 import AVFoundation
 import SwiftUI
+import PhotosUI
 
 @MainActor
 @Observable
@@ -9,6 +10,10 @@ final class CameraViewModel {
     private(set) var status: CameraStatus = .stopped {
         didSet {
             if status != .running {
+                controlsFullscreen = false
+                settingTask?.cancel()
+                pendingBias = nil
+                settingPending = false
                 cancelTimer()
                 zoomTask?.cancel()
                 zooming = false
@@ -20,6 +25,7 @@ final class CameraViewModel {
         didSet {
             guard oldValue != mode else { return }
             guide = GuideSession()
+            dismissedSettings = false
             refreshAnalysis()
         }
     }
@@ -35,9 +41,25 @@ final class CameraViewModel {
     var choices: [Opportunity] { discovery?.choices ?? [] }
     var target: FramingTarget? { guide.target }
     var alignment: GuideMatch { guide.alignment }
-    var ready: Bool { guide.phase == .ready && !zooming && !testing }
+    private(set) var captureAdvice = CaptureAdviceFilter()
+    private(set) var pendingBias: Float?
+    private(set) var settingPending = false
+    private(set) var undoChange: CameraChange?
+    private var settingTask: Task<Void, Never>?
+    private var userFocused = false
+    private var dismissedSettings = false
+    var suggestion: CaptureProposal? {
+        guard preferences.captureSuggestions, !testing, !zooming, !settingPending, !dismissedSettings, undoChange == nil,
+              status == .running, coaching || guide.phase == .ready else { return nil }
+        guard let offer = captureAdvice.offer, offer.stillApplies(to: raw) else { return nil }
+        return offer
+    }
+    var ready: Bool {
+        guide.phase == .ready && !zooming && !testing && !settingPending && suggestion == nil
+            && !controls.device.adjusting && (!preferences.captureSuggestions || !captureAdvice.checking || dismissedSettings || undoChange != nil)
+    }
     var suggestedZoom: Double? {
-        guard let target, !testing, !zooming, controls.scale.bounds.contains(target.desiredZoom),
+        guard let target, !testing, !zooming, controls.canReach(target),
               alignment.cue == .tighter || alignment.cue == .wider ||
                 (alignment.cue == .lost && controls.zoom > target.desiredZoom * 1.045)
         else { return nil }
@@ -47,8 +69,62 @@ final class CameraViewModel {
     var diagnostics = false
     var compareBoxes = false
     var selecting = false
-    var grid = false
-    var viewport = CGSize.zero { didSet { refreshAnalysis() } }
+    private let defaults: UserDefaults
+    var preferences: CameraPreferences {
+        didSet {
+            if preferences != oldValue { preferences.write(to: defaults) }
+            if oldValue.aspect != preferences.aspect || (controls.front && oldValue.mirror != preferences.mirror) {
+                framingChanged()
+            } else if oldValue.captureSuggestions != preferences.captureSuggestions {
+                refreshAnalysis()
+            }
+        }
+    }
+    var grid: Bool { preferences.grid }
+    private(set) var orientation = CameraOrientation.portrait
+    var geometry: CameraGeometry {
+        CameraGeometry(orientation: orientation, angles: controls.angles,
+                       mirrored: controls.front && controls.canMirror && preferences.mirror, aspect: preferences.aspect)
+    }
+    private(set) var controlsFullscreen = false
+    private(set) var outputReady = false
+    var explaining = false
+
+    func resetPreferences() {
+        preferences = CameraPreferences.reset(in: defaults)
+        mode = preferences.startingMode
+    }
+
+    func rotate(_ value: CameraOrientation) {
+        guard value != orientation else { return }
+        orientation = value
+        framingChanged()
+    }
+
+    private func framingChanged() {
+        // Registration supports translation and zoom, never a rotated or
+        // differently cropped reference. Forget skipped patches as well.
+        if !testing {
+            guide = GuideSession()
+            dismissedSettings = false
+            if case .focus = undoChange?.to { undoChange = nil }
+            if status == .running { configurePreview() }
+            refreshAnalysis()
+        }
+    }
+
+    private func configurePreview() {
+        if !geometry.apply(to: preview.connection) { status = .failed("Camera orientation unavailable.") }
+    }
+
+    func observeReadiness() async {
+        for await ready in camera.hardware.readiness { outputReady = ready }
+    }
+
+    func observeHardware() async {
+        for await fullscreen in camera.hardware.fullscreen { controlsFullscreen = fullscreen }
+    }
+    var viewport = CGSize.zero { didSet { if oldValue != viewport { refreshAnalysis() } } }
     private(set) var scene: SceneObservation?
     private(set) var raw: [Placement] = []
     private(set) var tracker = SubjectTracker()
@@ -66,7 +142,11 @@ final class CameraViewModel {
 
     private(set) var controls = CameraControls()
     private(set) var zooming = false
-    var flash: AVCaptureDevice.FlashMode = .off
+    var flash: AVCaptureDevice.FlashMode = .off {
+        didSet {
+            if oldValue != flash && status == .running && !settingPending { _ = invalidateSettings(enabled: true) }
+        }
+    }
     var timerSeconds = 0
     private(set) var countdown: Int?
     private var timerTask: Task<Void, Never>?
@@ -75,8 +155,26 @@ final class CameraViewModel {
     private var exposureRevision = 0
     private(set) var busy = false
     private(set) var photo: ReviewPhoto?
-    private(set) var recent: CGImage?
-    var message: String?
+    private(set) var recent: RecentPhoto?
+    private(set) var originalState = OriginalState.unsaved
+    private(set) var file: CapturedFile?
+    private let decoder = ReviewWorker()
+    private let library: any PhotoWriting
+    private(set) var importing = false
+    private var importTask: Task<Void, Never>?
+    private var importID: UUID?
+    private(set) var shutterCount = 0
+    private(set) var timing = ""
+    private let startTime = ProcessInfo.processInfo.systemUptime
+    var canShoot: Bool {
+        active && !busy && !importing && file == nil && photo == nil && !testing && !zooming &&
+            status == .running && message == nil && !explaining && frameMatches && (outputReady || countdown != nil)
+    }
+    private var frameMatches: Bool {
+        viewport.height > 0 && abs(viewport.width - geometry.ratio * viewport.height) < 2
+    }
+    var needsLibrarySettings = false
+    var message: String? { didSet { if message == nil { needsLibrarySettings = false } } }
     private var active = false
     private var revision = 0
 
@@ -92,24 +190,33 @@ final class CameraViewModel {
     private let launchingSample = false
     #endif
 
-    init() {
+    init(defaults: UserDefaults = .standard, library: any PhotoWriting = PhotoLibraryWriter()) {
+        self.library = library
+        self.defaults = defaults
+        let values = CameraPreferences.read(from: defaults)
+        preferences = values
         camera = CameraService()
         preview = AVCaptureVideoPreviewLayer()
         camera.bindPreview(preview)
         preview.videoGravity = .resizeAspectFill
+        mode = values.startingMode
     }
 
     func observe() async {
         for await state in camera.statuses {
             guard active, photo == nil, !testing else { continue }
             if state == .running {
+                let startRevision = revision
                 let capabilities = await camera.controls()
-                guard active, photo == nil, !testing else { continue }
+                guard startRevision == revision, active, photo == nil, !testing else { continue }
                 controls = capabilities
+                if let undoChange, !undoChange.matches(controls) { self.undoChange = nil }
                 if !controls.flashModes.contains(flash) { flash = .off }
-                if let link = preview.connection, link.isVideoRotationAngleSupported(90) {
-                    link.videoRotationAngle = 90
+                guard geometry.apply(to: preview.connection) else {
+                    status = .failed("Camera orientation unavailable.")
+                    continue
                 }
+                if timing.isEmpty { timing = elapsed("Start", since: startTime) }
             }
             status = state
         }
@@ -121,34 +228,46 @@ final class CameraViewModel {
             refreshAnalysis()
             let latest = await camera.controls()
             guard status == .running else { continue }
-            controls.lens = latest.lens
-            controls.scale = latest.scale
-            controls.flashModes = latest.flashModes
+            let requested = controls.zoom
+            controls = latest
+            if let undoChange, !undoChange.matches(latest) { self.undoChange = nil }
+            if zooming { controls.zoom = requested }
             if !controls.flashModes.contains(flash) { flash = .off }
-            if !zooming { controls.zoom = latest.zoom }
+            refreshAnalysis()
         }
+    }
+
+    func background() {
+        guide = GuideSession()
+        timerSeconds = 0
+        flash = .off
+        undoChange = nil
+        dismissedSettings = false
+        userFocused = false
+        Task { await camera.resetOnNextStart() }
     }
 
     func update(active: Bool) {
         self.active = active
         revision += 1
         let current = revision
-        let start = active && photo == nil && !testing && !launchingSample
+        let start = active && photo == nil && file == nil && !testing && !launchingSample
         status = .stopped
         Task { await camera.setActive(start, revision: current) }
     }
 
     private func refreshAnalysis() {
-        let enabled = mode.analyzes && status == .running && !testing && !zooming
+        let enabled = mode.analyzes && status == .running && !testing && !zooming && frameMatches && !settingPending
         let size = viewport
-        camera.settings.withLock { $0.invalidate(viewport: size, enabled: enabled) }
+        let frame = geometry
+        camera.settings.withLock { $0.invalidate(viewport: size, enabled: enabled, geometry: frame) }
         expiry?.cancel()
         selecting = false
         clear()
         hintTask?.cancel()
         hint = nil
         #if DEBUG
-        if mode.analyzes, let image = testImage, active {
+        if mode.analyzes, let image = testImage, active, photo == nil {
             guide.restoreStill()
             apply(image.observation, time: ProcessInfo.processInfo.systemUptime)
             assess(image.image, source: image.observation.imageSize)
@@ -181,6 +300,7 @@ final class CameraViewModel {
             }
             let moving = lastSignature.map { result.signature?.differs(from: $0, motion: true) == true } ?? false
             let cut = lastSignature.map { result.signature?.differs(from: $0) == true } ?? false
+            if cut { dismissedSettings = false }
             if cut || (scene != nil && scene?.imageSize != observation.imageSize) {
                 let locked = tracker.locked
                 clear()
@@ -190,7 +310,7 @@ final class CameraViewModel {
             analysisFailed = false
             rate = result.frequency
             apply(observation, time: result.completed)
-            if moving && (target == nil || ready || guide.phase == .refining) {
+            if moving && (target == nil || guide.phase == .ready || guide.phase == .refining) {
                 // Discard work started on a different view. Keep the pinned
                 // matcher running while the photographer follows a cue.
                 resetAssessment()
@@ -265,6 +385,7 @@ final class CameraViewModel {
     }
 
     private func resetAssessment() {
+        captureAdvice = CaptureAdviceFilter()
         evaluationTask?.cancel()
         evaluationTask = nil
         evaluationExpiry?.cancel()
@@ -283,6 +404,7 @@ final class CameraViewModel {
     }
 
     func endGuide() {
+        dismissedSettings = false
         guide.skip()
         resetAssessment()
         #if DEBUG
@@ -291,7 +413,7 @@ final class CameraViewModel {
     }
 
     private func assess(_ image: CGImage, source: CGSize) {
-        guard mode.analyzes, evaluationTask == nil else { return }
+        guard mode.analyzes, evaluationTask == nil, !settingPending else { return }
         let generation = camera.settings.withLock { state in
             state.nextAssessment = .infinity
             return state.generation
@@ -312,6 +434,8 @@ final class CameraViewModel {
         evaluationTask = Task { [self] in
             let result = await evaluator.evaluate(image: image, subjects: subjects, source: source,
                                                   mode: mode, budget: limit, target: target, zoom: zoom, optics: optics)
+            guard !Task.isCancelled else { return }
+            let latest = !testing && result?.evidence != nil ? await camera.controls() : nil
             guard !Task.isCancelled else { return }
             checking = false
             evaluationTask = nil
@@ -336,9 +460,11 @@ final class CameraViewModel {
                 } else {
                     verdictFilter.update(result.original)
                     verdict = verdictFilter.current
+                    considerSettings(result.captureEvidence, latest: latest)
                 }
-            case .alignment(let match):
+            case .alignment(let match, let evidence):
                 guide.observe(match)
+                considerSettings(evidence, latest: latest)
             case nil: resetAssessment(); return
             }
             evaluationExpiry?.cancel()
@@ -361,6 +487,25 @@ final class CameraViewModel {
     }
 
     #if DEBUG
+    func loadReview(_ url: URL?) {
+        guard !busy else { return }
+        busy = true
+        cancelTimer()
+        Task {
+            defer { busy = false }
+            do {
+                let sample = try await ReviewWorker().sample(url)
+                originalState = .unsaved
+                file = CapturedFile(data: sample.original, before: nil)
+                photo = sample
+            } catch { message = error.localizedDescription }
+            #if targetEnvironment(simulator)
+            launchingSample = false
+            #endif
+            update(active: active)
+        }
+    }
+
     func loadImage(_ url: URL?) {
         guard !busy else { return }
         cancelTimer()
@@ -387,9 +532,16 @@ final class CameraViewModel {
     #endif
 
     func focus(at point: CGPoint) {
-        let target = preview.captureDevicePointConverted(fromLayerPoint: point)
+        guard status == .running, !busy, controls.canMeterOrFocus, frameMatches else { return }
+        userFocused = true
+        if case .focus = undoChange?.to { undoChange = nil }
+        if !settingPending { _ = invalidateSettings(enabled: true) }
+        guard let normalized = CameraGeometry.normalized(point, in: CGRect(origin: .zero, size: viewport)),
+              let layer = CameraGeometry.layerPoint(normalized, in: preview.bounds) else { return }
+        let target = preview.captureDevicePointConverted(fromLayerPoint: layer)
+        let generation = camera.settings.withLock { $0.generation }
         Task {
-            do { try await camera.focus(at: target) }
+            do { try await camera.focus(at: target, generation: generation) }
             catch { message = error.localizedDescription }
         }
     }
@@ -425,24 +577,118 @@ final class CameraViewModel {
         }
     }
 
+    private func considerSettings(_ evidence: CaptureEvidence?, latest: CameraControls?) {
+        guard preferences.captureSuggestions, let latest, let evidence, !testing, !settingPending, status == .running,
+              latest.device.id == controls.device.id else {
+            captureAdvice = CaptureAdviceFilter()
+            return
+        }
+        controls = latest
+        if let undoChange, !undoChange.matches(latest) { self.undoChange = nil }
+        var point: CGPoint?
+        if let focus = latest.device.focusPoint, viewport.width > 0, viewport.height > 0 {
+            let local = preview.layerPointConverted(fromCaptureDevicePoint: focus)
+            point = CameraGeometry.normalized(local, in: preview.bounds)
+        }
+        captureAdvice.update(evidence, camera: latest.captureHardware(visibleFocus: point, flash: flash),
+                             userFocused: userFocused)
+    }
+
+    private func invalidateSettings(enabled: Bool) -> Int {
+        resetAssessment()
+        guide.recheckSettings()
+        let size = viewport
+        let allow = enabled && mode.analyzes && status == .running && !testing && !zooming && frameMatches
+        let frame = geometry
+        return camera.settings.withLock {
+            $0.invalidate(viewport: size, enabled: allow, geometry: frame)
+            return $0.generation
+        }
+    }
+
+    func keepSettings() {
+        dismissedSettings = true
+    }
+
+    func applySuggestion(_ shown: CaptureProposal) {
+        guard let proposal = suggestion, proposal.supported, !busy, countdown == nil,
+              proposal.camera.lensID == shown.camera.lensID, proposal.adjustment == shown.adjustment else { return }
+        let change: CameraChange
+        switch proposal.adjustment {
+        case .bias(let value):
+            change = CameraChange(lensID: proposal.camera.lensID, from: .bias(proposal.camera.bias), to: .bias(value))
+        case .focus(let point):
+            guard let prior = controls.device.focusPoint, viewport.width > 0, viewport.height > 0 else { return }
+            guard let layer = CameraGeometry.layerPoint(point, in: preview.bounds) else { return }
+            let converted = preview.captureDevicePointConverted(fromLayerPoint: layer)
+            change = CameraChange(lensID: proposal.camera.lensID, from: .focus(prior), to: .focus(converted))
+        }
+        guard change.allowed(on: controls) else { return }
+        adjust(change.to, change: change)
+    }
+
+    func undoAdjustment() {
+        guard let change = undoChange, change.allowed(on: controls), !settingPending else { return }
+        adjust(change.to, change: change, restoring: true)
+    }
+
     func expose(_ value: Float) {
-        controls.bias = value
+        guard value.isFinite else { return }
+        let bounds = controls.exposure
+        let requested = min(bounds.upperBound, max(bounds.lowerBound, value))
+        adjust(.bias(requested), change: nil)
+    }
+
+    private func adjust(_ setting: CaptureAdjustment, change: CameraChange?, restoring: Bool = false) {
+        guard status == .running, !testing, !busy, !zooming, countdown == nil else { return }
+        settingTask?.cancel()
         exposureRevision += 1
         let request = exposureRevision
-        Task {
-            do { try await camera.expose(value, request: request) }
-            catch {
-                let latest = await camera.controls()
-                guard request == exposureRevision else { return }
-                controls.bias = latest.bias
-                message = error.localizedDescription
+        if case .bias(let value) = setting { pendingBias = value }
+        settingPending = true
+        let generation = invalidateSettings(enabled: false)
+        settingTask = Task {
+            let actual: CameraControls
+            var failed = false
+            do {
+                actual = try await camera.configureCapture(setting, change: change,
+                                                          generation: generation, request: request)
+            } catch {
+                guard !Task.isCancelled else { return }
+                actual = await camera.controls()
+                failed = true
             }
+            guard !Task.isCancelled, request == exposureRevision else { return }
+            pendingBias = nil
+            settingPending = false
+            let stillCurrent = camera.settings.withLock { $0.generation == generation }
+            if !stillCurrent {
+                // A mode change may have reopened sampling while the setter
+                // completed. Refresh from the active lens, never an old task.
+                let updated = await camera.controls()
+                guard request == exposureRevision, !Task.isCancelled, status == .running else { return }
+                if !zooming { controls = updated }
+                refreshAnalysis()
+                if let change, change.reversed.matches(updated) {
+                    undoChange = restoring ? nil : change.reversed
+                }
+                return
+            }
+            controls = actual
+            if failed {
+                if let undoChange, !undoChange.matches(actual) { self.undoChange = nil }
+                showHint("Check the current camera settings")
+            } else {
+                undoChange = restoring ? nil : change?.reversed
+                dismissedSettings = true
+            }
+            _ = invalidateSettings(enabled: true)
         }
     }
 
     func shutter() {
         if countdown != nil { cancelTimer(); return }
-        guard !busy, status == .running, !zooming else { return }
+        guard canShoot else { return }
         guard timerSeconds > 0 else { capture(); return }
         countdown = timerSeconds
         timerTask = Task {
@@ -450,6 +696,10 @@ final class CameraViewModel {
                 do { try await Task.sleep(for: .seconds(1)) } catch { return }
                 if remaining == 1 {
                     countdown = nil
+                    guard canShoot else {
+                        showHint("Camera unavailable · Timer cancelled")
+                        return
+                    }
                     capture()
                     return
                 }
@@ -464,35 +714,181 @@ final class CameraViewModel {
         countdown = nil
     }
 
-    private func capture() {
-        guard !busy, status == .running, active else { return }
+    func switchCamera() {
+        guard active, status == .running, !busy, !importing, !zooming, controls.canSwitch, countdown == nil, !settingPending else { return }
         busy = true
+        status = .stopped
+        guide = GuideSession()
+        controls = CameraControls()
+        userFocused = false
+        undoChange = nil
+        dismissedSettings = false
+        flash = .off
         Task {
             defer { busy = false }
-            do {
-                photo = try await camera.capture(flash: flash)
-                if mode == .guide { guide.capture() }
+            do { try await camera.switchCamera() }
+            catch {
+                message = error.localizedDescription
                 update(active: active)
-            } catch { message = error.localizedDescription }
+            }
         }
     }
 
-    func save() {
-        guard let photo, !busy else { return }
+    private func elapsed(_ label: String, since start: Double) -> String {
+        label + String(format: " %.0f ms", (ProcessInfo.processInfo.systemUptime - start) * 1000)
+    }
+
+    private func capture() {
+        guard canShoot else { return }
+        let intent = PhotoIntent(guided: target != nil, idea: target?.item.idea)
+        let frame = geometry, behavior = preferences.behavior, flash = flash
+        let start = ProcessInfo.processInfo.systemUptime
+        busy = true
+        shutterCount += 1
+        Task {
+            do {
+                var captured = try await camera.capture(flash: flash, geometry: frame)
+                captured.intent = intent
+                captured.geometry = frame
+                await receive(captured, behavior: behavior, start: start)
+            } catch {
+                busy = false
+                message = error.localizedDescription
+            }
+        }
+    }
+
+    func receive(_ captured: CapturedFile, behavior: CaptureBehavior, start: Double) async {
+        guard file == nil else { return }
+        busy = true
+        defer { busy = false }
+        let request = captured.submittedAt.map { String(format: "Request %.0f ms · ", ($0 - start) * 1000) } ?? ""
+        timing = request + elapsed("Shot", since: start)
+        guide = GuideSession()
+        dismissedSettings = false
+        originalState = .unsaved
+        file = captured
+        if behavior.opensReview { update(active: active) }
+        else { refreshAnalysis() }
+
+        // Keep one owner until both operations finish, even if Photos
+        // commits before ImageIO has produced the review preview.
+        if behavior.automatic {
+            guard originalState.begin() else { return }
+            async let writing = write(captured, choice: .original, automatic: behavior)
+            if behavior.opensReview { await showReview(captured, start: start) }
+            await writing
+        } else {
+            await showReview(captured, start: start)
+        }
+    }
+
+    private func showReview(_ captured: CapturedFile, start: Double) async {
+        do {
+            photo = try await decoder.decode(captured)
+            timing += " · " + elapsed("Review", since: start)
+        } catch {
+            // Retain the bytes even if ImageIO cannot make a preview.
+            message = "Preview unavailable. You can still keep the full original."
+        }
+    }
+
+    func save(_ choice: SaveChoice) {
+        guard let file, !busy, originalState != .saving else { return }
+        if choice.includesOriginal && !originalState.begin() { return }
         busy = true
         Task {
             defer { busy = false }
-            do {
-                try await photo.save()
-                recent = photo.preview
-                retake()
-            } catch { message = error.localizedDescription }
+            await write(file, choice: choice, automatic: nil)
+        }
+    }
+
+    private func write(_ file: CapturedFile, choice: SaveChoice, automatic: CaptureBehavior?) async {
+        let start = ProcessInfo.processInfo.systemUptime
+        do {
+            recent = try await library.save(file, choice: choice)
+            if choice.includesOriginal { originalState.complete(success: true) }
+            timing += " · " + elapsed("Save", since: start)
+            if automatic == .quick {
+                self.file = nil
+                showHint("Original saved")
+                if active && status != .running { update(active: true) }
+            } else if automatic == nil {
+                closeReview()
+            }
+        } catch {
+            if choice.includesOriginal { originalState.complete(success: false) }
+            if case CameraError.libraryDenied = error { needsLibrarySettings = true }
+            if automatic == .quick {
+                update(active: active)
+                await showReview(file, start: start)
+            }
+            message = "Couldn’t save. " + error.localizedDescription
         }
     }
 
     func retake() {
+        guard !busy else { return }
+        closeReview()
+    }
+
+    private func closeReview() {
         guide = GuideSession()
         photo = nil
+        file = nil
+        originalState = .unsaved
+        dismissedSettings = false
         update(active: active)
+    }
+
+    func openRecent() {
+        guard let recent else { return }
+        loadExisting { recent.file }
+    }
+
+    func pick(_ item: PhotosPickerItem) {
+        loadExisting {
+            guard let data = try await item.loadTransferable(type: Data.self) else { throw EditError.unsupported }
+            return CapturedFile(data: data, before: nil)
+        }
+    }
+
+    func loadExisting(_ load: @escaping @Sendable () async throws -> CapturedFile) {
+        guard !busy, photo == nil, file == nil else { return }
+        cancelTimer()
+        cancelImport()
+        let id = UUID()
+        importID = id
+        importing = true
+        importTask = Task {
+            defer {
+                if importID == id {
+                    importing = false
+                    importTask = nil
+                    importID = nil
+                }
+            }
+            do {
+                let incoming = try await load()
+                try Task.checkCancellation()
+                let decoded = try await decoder.decode(incoming, imported: true)
+                guard importID == id, !Task.isCancelled else { return }
+                timing = "Existing photo"
+                originalState = .existing
+                file = incoming
+                photo = decoded
+                update(active: active)
+            } catch {
+                guard importID == id, !Task.isCancelled, !(error is CancellationError) else { return }
+                message = "Couldn’t open this photo. Choose a JPEG, HEIF or PNG. For iCloud photos, check your connection and try again."
+            }
+        }
+    }
+
+    func cancelImport() {
+        importTask?.cancel()
+        importTask = nil
+        importID = nil
+        importing = false
     }
 }

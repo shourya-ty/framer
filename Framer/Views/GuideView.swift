@@ -37,7 +37,6 @@ struct GuidePanel: View {
             }
         }
         .animation(.easeOut(duration: 0.18), value: model.guide.phase)
-        .sensoryFeedback(.impact(weight: .light), trigger: model.ready) { _, ready in ready }
     }
 
     @ViewBuilder private var direction: some View {
@@ -58,6 +57,10 @@ struct GuidePanel: View {
                 .padding(.horizontal, 10).frame(minHeight: 39)
                 .background(Color.signal.opacity(0.12), in: Capsule())
             }
+        } else if model.alignment.cue == .tighter || model.alignment.cue == .wider {
+            Text("Zoom unavailable · Skip this shot")
+        } else if model.guide.phase == .ready && !model.ready {
+            Text("Checking camera…")
         } else if model.guide.phase == .found {
             Text("Frame this view")
         } else {

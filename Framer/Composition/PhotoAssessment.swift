@@ -1,6 +1,6 @@
 import Foundation
 
-enum CameraMode: String, CaseIterable, Sendable {
+enum CameraMode: String, CaseIterable, Codable, Sendable {
     case photo = "Photo", coach = "Coach", guide = "Guide"
     var analyzes: Bool { self != .photo }
 }
@@ -31,6 +31,7 @@ struct PhotoAssessment: Sendable {
     let observations: [TechniqueEvidence]
     let strength: TechniqueEvidence?
     private(set) var action: String?
+    private(set) var suggestedTrim: CGRect?
     private(set) var why: String
 
     init(
@@ -145,6 +146,7 @@ struct PhotoAssessment: Sendable {
             observations.allSatisfy({ $0.technique == .detail || $0.regions.allSatisfy(rect.contains) })
         else { return }
         explanation = "Try trimming the busy " + edge + " edge."
+        suggestedTrim = rect
         action = explanation
         why = "A slightly tighter view keeps the main detail and leaves fewer distractions along the border."
     }
