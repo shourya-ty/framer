@@ -4,6 +4,7 @@ struct CameraSettings: View {
     @Bindable var model: CameraViewModel
     @Environment(\.dismiss) private var dismiss
     #if DEBUG && targetEnvironment(simulator)
+    @State private var about = StudioFixture.name == "about"
     @State private var performance = ProcessInfo.processInfo.arguments.contains("-FramerPerformance")
     #endif
 
@@ -23,8 +24,8 @@ struct CameraSettings: View {
                     }
                 } header: { Text("Camera") } footer: {
                     switch model.preferences.behavior {
-                    case .quick: Text("Save the full original while you keep shooting. Export your frame from the thumbnail.")
-                    case .review: Text("Review each shot before saving. The original includes everything outside your chosen frame.")
+                    case .quick: Text("Save the full original and keep shooting. Tap the thumbnail to save your chosen frame separately.")
+                    case .review: Text("Review each shot before saving. The original keeps the full view.")
                     case .saveAndReview: Text("Save the full original and open Review. Edits are saved separately.")
                     }
                 }
@@ -38,14 +39,7 @@ struct CameraSettings: View {
                 }
                 Section("General") {
                     NavigationLink("How to use Framer") { CameraHelp() }
-                    NavigationLink("Privacy") {
-                        List {
-                            Text("Camera analysis and editing run on this iPhone. Framer doesn’t save live frames or upload your photographs.")
-                            Text("Saving uses add-only access to Photos. The system picker shares only what you choose. Photos may download an original from iCloud.")
-                            Text("Keep Framer open until saves finish. Pending shots and the most recent saved preview stay in memory.")
-                            Text("A quick retake can keep the camera active for up to three seconds in Review. Leaving the app stops the camera.")
-                        }.navigationTitle("Privacy").navigationBarTitleDisplayMode(.inline)
-                    }
+                    NavigationLink("About Framer") { AboutFramer() }
                     #if DEBUG
                     NavigationLink("Performance") { PerformanceDiagnostics(model: model) }
                     #endif
@@ -54,12 +48,47 @@ struct CameraSettings: View {
             }
             .tint(.signal)
             #if DEBUG && targetEnvironment(simulator)
+            .navigationDestination(isPresented: $about) { AboutFramer() }
             .navigationDestination(isPresented: $performance) { PerformanceDiagnostics(model: model) }
             #endif
             .navigationTitle("Camera settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("Done") { dismiss() } }
         }
+    }
+}
+
+private struct AboutFramer: View {
+    private var version: String {
+        let info = Bundle.main.infoDictionary
+        let release = info?["CFBundleShortVersionString"] as? String ?? "–"
+        let build = info?["CFBundleVersion"] as? String ?? "–"
+        return "Version \(release)  ·  Build \(build)"
+    }
+
+    var body: some View {
+        List {
+            VStack(spacing: Studio.gap) {
+                Image("FramerMark").resizable().frame(width: 88, height: 88)
+                    .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                    .accessibilityHidden(true)
+                Text("Framer").font(.title.bold()).accessibilityAddTraits(.isHeader)
+                Text(version).font(.subheadline.monospacedDigit()).foregroundStyle(Color.quiet)
+                Text("Explore a scene, line up a frame and refine the photo after you shoot.")
+                    .font(.body).padding(.top, Studio.gap)
+            }
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: .infinity).padding(.vertical, Studio.gap)
+            .listRowBackground(Color.clear)
+            Section("Privacy") {
+                Text("Framer analyzes and edits photos on this iPhone. It never records live frames or uploads your photos.")
+                Text("Saving only requires permission to add to Photos. The picker shares just the photo you choose. Photos may download it from iCloud.")
+                Text("Keep Framer open until saving finishes. Pending shots and your most recent saved photo stay in memory.")
+                Text("The camera can stay active for up to three seconds in Review for a quick retake. Leaving the app stops it.")
+            }
+        }
+        .navigationTitle("About Framer")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 
@@ -76,8 +105,9 @@ struct CameraHelp: View {
             }
             Section("Controls") {
                 Text("Tap or swipe the modes. Tap to focus, pinch to zoom or use ± for brightness. Open the options menu for the timer and grid.")
+                Text("Tap a zoom preset, pinch the viewfinder or slide across the zoom numbers. Hold a number to open the dial. Slide left to zoom in and right to zoom out. Dots mark lens positions.")
                 Text("Hold a detected subject in Coach to track its framing. This leaves camera focus independent. Tap a tip to learn why.")
-                Text("In Guide, tap the reference to enlarge it or Skip to keep looking. Apply suggested zoom yourself. Shoot whenever you like.")
+                Text("In Guide, tap the reference to enlarge it. Follow the arrow, tap a suggested zoom or skip the frame. You can shoot at any time.")
             }
             Section("Review") {
                 Text("Tap the photo to hide or show controls. Hold to see the full original, or choose Compare original in the options menu.")

@@ -5,6 +5,7 @@ import SwiftUI
 struct ViewfinderGestures: UIViewRepresentable {
     let model: CameraViewModel
     let focus: (CGPoint) -> Void
+    let pinchBegan: () -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -55,8 +56,12 @@ struct ViewfinderGestures: UIViewRepresentable {
 
         @objc func pinch(_ sender: UIPinchGestureRecognizer) {
             let model = parent.model
-            guard model.status == .running, model.countdown == nil else { return }
-            if sender.state == .began { zoomStart = model.controls.zoom }
+            guard model.status == .running || (model.testing && StudioFixture.camera),
+                  model.countdown == nil, !model.busy else { return }
+            if sender.state == .began {
+                parent.pinchBegan()
+                zoomStart = model.controls.zoom
+            }
             if sender.state == .changed || sender.state == .ended {
                 model.zoom(to: zoomStart * sender.scale, ramp: false)
             }

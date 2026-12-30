@@ -5,7 +5,8 @@ import AVFoundation
 struct ZoomScale: Equatable, Sendable {
     let bounds: ClosedRange<Double>
     let multiplier: Double
-    let presets: [Double] // hardware factors
+    let presets: [Double] // hardware factors, including secondary native crops
+    let lensFactors: [Double] // constituent positions only
     let wide: Double
 
     init(bounds: ClosedRange<Double>, switchFactors: [Double] = [], wideIndex: Int? = nil,
@@ -19,6 +20,7 @@ struct ZoomScale: Equatable, Sendable {
         multiplier = factor
         let initial = min(bounds.upperBound, max(bounds.lowerBound, 1 / factor))
         wide = initial
+        lensFactors = Set(lenses.filter { bounds.contains($0) }).sorted()
         let available = (lenses + nativeCrops + [initial]).filter { bounds.contains($0) }
         presets = available.sorted().reduce(into: []) { values, next in
             if let last = values.last, (next - last) * factor < 0.05 { return }
@@ -32,6 +34,10 @@ struct ZoomScale: Equatable, Sendable {
     }
 
     func displayed(_ hardware: Double) -> Double { clamped(hardware) * multiplier }
+
+    func hardware(forDisplayed value: Double) -> Double { clamped(value / multiplier) }
+
+    var adjustable: Bool { bounds.lowerBound < bounds.upperBound }
 }
 
 struct CameraControls: Sendable {

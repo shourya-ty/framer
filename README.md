@@ -14,13 +14,21 @@ Framer is an iPhone camera. **Guide** finds one shot in the scene and helps you 
 
 Tap a mode name or swipe horizontally across the names. The shutter stays in place. The first tip changes with the mode. Tap it to learn about all three modes, dismiss it with **×**, or start shooting. Revisit **… → Camera settings → How to use Framer** at any time.
 
-Open **… → Camera settings**. Choose **Default mode**, **After capture** and **Aspect ratio**. The defaults are Coach, Review and 4:3. Grid, level, light and focus suggestions, haptics and front-camera mirroring also persist on this iPhone. **Reset Preferences** returns to the defaults. Switching modes while shooting leaves the next launch preference alone. Zoom, exposure, focus and timer choices are temporary.
+Open **… → Camera settings**. Choose **Default mode**, **After capture** and **Aspect ratio**. The defaults are Coach, Review and 4:3. Grid, level, light and focus suggestions, haptics and front-camera mirroring also persist on this iPhone. **Reset Preferences** returns to the defaults. Switching modes while shooting leaves the next launch preference alone. Zoom, exposure, focus and timer choices are temporary. **About Framer** shows the installed version, build and privacy details.
 
 - Tap the ratio at the edge of the viewfinder for **4:3**, **3:2**, **16:9** or **1:1**. The long side follows the interface. Black space outside the viewfinder is excluded from the intended picture. A frame never cuts pixels out of the original camera file.
 - Turn the phone with iOS rotation lock off. Landscape moves the shutter to the side and places editing controls beside the photograph. With rotation lock on, the camera follows the locked interface. Turning, switching cameras or changing the frame releases the subject lock and restarts live Guide search.
 - Use the camera flip button when available. **Mirror front camera** defaults to on for both the selfie preview and the photo. Try the timer for a group. Focus, metering, flash and zoom depend on the active camera. Face boxes help with placement, margins and lighting. Framer performs no identity recognition or beauty processing.
 - The optional level uses motion while the viewfinder is open. The center line turns green near level and disappears when the phone is nearly flat or too tilted. It works in Photo with Vision off.
 - On iOS 17.2 or later, release a supported volume or Camera Control shutter button while the viewfinder is active. The timer and current save choice apply. On compatible devices with iOS 18 or later, Camera Control also offers system zoom. Screen controls remain available.
+
+### Precision zoom
+
+Tap a preset for a smooth move to that value. To frame more precisely, hold any preset briefly or start dragging across the row. The curved ruler opens at your current zoom. Slide left to zoom in and right to zoom out. Stop anywhere in the supported range. Tap outside to close it immediately or lift and wait about 1.35 seconds. Closing keeps your framing. Pinch and Camera Control still work.
+
+- Read the current value at the lime line. Dots mark lens positions. Other marks can include crop presets. The camera may keep the same lens in low light or at close range. The range and presets depend on the active camera.
+- Crossing a lens position while dragging can give a light tap. Turn it off under **… → Camera settings → Haptic feedback**. With VoiceOver, swipe up or down on a preset or the dial to move to the next tenth. Use **Open zoom dial** for a persistent ruler and double-tap it to close.
+- Shoot while adjusting. A direct drag uses your latest request. A preset move stops at the zoom the camera has reached. Guide keeps its reference and checks the new view before confirming alignment.
 
 ### Decide what happens after a shot
 
@@ -67,7 +75,7 @@ In **Review**, open **… → Photo details** for the camera reading just before
 | --- | --- |
 | Focus and meter | Tap the subject. Yellow corners briefly mark the tap. VoiceOver also offers center focus and, in Coach, a separate lock action for a visible subject. |
 | Choose a coaching subject | In Coach, hold for about 0.4 seconds. Lift inside a dashed candidate. Green corners indicate a composition lock. Tap **Release** to return to automatic selection. Focus and exposure stay independent. |
-| Zoom | Pinch or tap a device-specific preset. Pinch values between presets appear separately. Available focal lengths vary. AVFoundation can use digital crop or change the physical lens according to scene conditions. |
+| Zoom | Pinch or tap a preset. Hold or slide across the row for [precision zoom](#precision-zoom). |
 | Adjust brightness | Tap **±**, drag the exposure compensation slider, tap the EV value to reset, then tap the checkmark. |
 | Flash and timer | Flash stays on the top or left edge where supported. Choose **… → Self-timer** for 3 or 10 seconds. The active timer appears beside flash. Tap it to change or turn it off. Press the shutter during a countdown to cancel. |
 | Grid and diagnostics | Toggle **… → Thirds grid**. The grid hides while a Guide target is pinned. Under **…**, enable **Diagnostics** for roll, technique evidence and crop decisions. Timing is available in Debug. **Compare raw boxes** shows orange Vision rectangles beside stabilized corners. |
@@ -126,7 +134,7 @@ Debug builds provide **… → Open test image…**, **Sample scene** and **Retu
 
 Use **… → Review test photo…** in Debug to exercise editing with a local file. Use `-FramerLeft`, `-FramerRight` or `-FramerPortrait` to request a simulator interface orientation. The simulator argument `-FramerReview` opens the sample in Review. Add `-FramerAdjust` to open Light, or `-FramerFixture` to use `Documents/FramerReview.jpg` in the simulator app container.
 
-To inspect camera layouts in the Debug simulator, use `-FramerScene` followed by one of `photo`, `coach`, `strong`, `search`, `guide`, `align`, `ready`, `target`, `exposure`, `welcome` or `settings`. Add `-FramerFormat 16:9` in the Photo fixture to inspect a ratio. These scenes can simulate controls, evidence and registration for display. For editing, combine `-FramerReview` with `-FramerScene looks`, `gallery`, `preview`, `strength`, `edited`, `compare`, `immersive`, `tools`, `light`, `color`, `crop` or `save`. Available treatments still depend on the image.
+To inspect camera layouts in the Debug simulator, use `-FramerScene` followed by one of `photo`, `coach`, `strong`, `search`, `guide`, `align`, `ready`, `target`, `exposure`, `welcome`, `settings` or `about`. Add `-FramerFormat 16:9` in the Photo fixture to inspect a ratio. Try `-FramerScene align -FramerDial -FramerZoom 1.7` with `-FramerPortrait`, `-FramerLeft` or `-FramerRight`. The zoom argument uses displayed units. The fixture changes the controls over a static picture and simulates guidance. It cannot show actual lens changes or capture timing. For editing, combine `-FramerReview` with `-FramerScene looks`, `gallery`, `preview`, `strength`, `edited`, `compare`, `immersive`, `tools`, `light`, `color`, `crop` or `save`. Available treatments still depend on the image.
 
 For an independent local check on a Mac with Xcode and macOS 14 or later, run the same Vision and composition code from Terminal or VS Code.
 
@@ -166,11 +174,24 @@ xcodebuild -project Framer.xcodeproj -scheme Framer -configuration Release \
   -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build
 ```
 
-Stage 8.1 passed 187 tests on each of the iPhone 18 Pro and iPhone 17e simulators. See [interface checks and visual comparisons](docs/IMPLEMENTATION_GUIDE.md#stage-81--interface-simplification) for the scope of those checks. See [Stage 7.5 measurements and limitations](docs/IMPLEMENTATION_GUIDE.md#stage-75--camera-performance-and-responsiveness) for matched simulator and Mac results.
+Stage 8.5 passed all 199 tests on each of the iPhone 18 Pro and iPhone 17e simulators. See [zoom, app icon and verification](docs/IMPLEMENTATION_GUIDE.md#stage-85--precision-zoom-and-product-identity) for the scope of the tests and visual checks. See [Stage 7.5 measurements and limitations](docs/IMPLEMENTATION_GUIDE.md#stage-75--camera-performance-and-responsiveness) for matched simulator and Mac results.
+
+## App icon
+
+Edit [Framer.svg](Framer/Assets.xcassets/FramerMark.imageset/Framer.svg) for the mark in About Framer. Run `xcrun swift Tools/RenderIcon.swift` from the project root on macOS to rebuild the default, dark and tinted AppIcon images. The script sets the palette for each appearance.
 
 ## Manual iPhone checklist
 
 Record the device model, OS, lighting, active lens and any differences between the preview and full saved photo. Use subjects you have permission to photograph.
+
+### Stage 8.5 field check
+
+- [ ] Use Release on a real phone. Frame lettering near the edges in daylight and indoors. Tap each preset, hold a different preset without moving, then drag directly. Try 1.2×, 1.7×, 2.4× and 3.8× where supported. Check for jumps on opening, immediate reversal at both limits, and the same framing after timeout or an outside tap.
+- [ ] Scrub rapidly across several lens positions, alternating with pinch, presets and Camera Control. Check the readout against the preview after each move. Flip front and back during motion. Watch for stale values, stalls, jumps and temporary loss of preview. Repeat in portrait and both landscape directions.
+- [ ] Cross a dotted mark slowly, hover and reverse slightly. Expect one light tap, then another only after moving clear and crossing again. Check a crop-only preset and repeat with haptics off. Test focus, Coach subject lock, EV and mode changes. With VoiceOver, check the value, adjustable steps and dismissal. Repeat with Reduce Motion.
+- [ ] Pin a Guide shot. Zoom past the target, cross a lens position, cover the scene and come back. Check that the same reference, movement cue and shutter remain accessible, and that readiness only returns after the camera sees the target again.
+- [ ] Take ten shots at rest, ten during scrubs and ten partway through preset moves in matched light. Try both screen and hardware shutters. Compare request and delivery times with the [Stage 7.5 benchmark](#stage-75-iphone-benchmark), record missed inputs and inspect framing, orientation, lens metadata and original dimensions in Photos. Repeat with Quick Capture and after a timer.
+- [ ] Check the Home Screen icon with light, dark and tinted appearances where supported. Check the transition into the camera and compare **About Framer** with the installed version and build.
 
 ### Stage 8.1 field check
 

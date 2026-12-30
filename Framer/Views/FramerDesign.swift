@@ -13,6 +13,8 @@ enum Studio {
     static let gutter: CGFloat = 16
     static let touch: CGFloat = 44
     static let gap: CGFloat = 8
+    static let panelRadius: CGFloat = 14
+    static let dialValue = Font.headline.monospacedDigit()
     static let cue = Font.subheadline.weight(.semibold)
     static let caption = Font.caption.weight(.medium)
     static let value = Font.subheadline.monospacedDigit().weight(.semibold)
@@ -104,9 +106,9 @@ struct FrameMarks: View {
 extension CameraMode {
     var instruction: String {
         switch self {
-        case .photo: "Take the shot with guidance off."
-        case .coach: "Frame your shot. Coach offers a tip when it helps."
-        case .guide: "Pause, then follow the arrows to a suggested frame."
+        case .photo: "Frame and shoot without guidance."
+        case .coach: "Frame your shot. Tap a tip to see why."
+        case .guide: "Pause to find a frame, then follow the arrow."
         }
     }
 
@@ -138,7 +140,31 @@ enum StudioFixture {
         #endif
         return nil
     }()
+    #if DEBUG && targetEnvironment(simulator)
+    static var controls: CameraControls {
+        var sample = CameraControls()
+        sample.scale = ZoomScale(bounds: 1...16, switchFactors: [2, 6], wideIndex: 1, nativeCrops: [4])
+        let args = ProcessInfo.processInfo.arguments
+        if let index = args.firstIndex(of: "-FramerZoom"), index + 1 < args.count,
+           let value = Double(args[index + 1]) {
+            sample.zoom = sample.scale.hardware(forDisplayed: value)
+        } else { sample.zoom = sample.scale.wide }
+        sample.canSwitch = true
+        sample.flashModes = [.off, .auto, .on]
+        sample.exposure = -2...2
+        return sample
+    }
+    #endif
+
+    static var showDial: Bool {
+        #if DEBUG && targetEnvironment(simulator)
+        camera && ProcessInfo.processInfo.arguments.contains("-FramerDial")
+        #else
+        false
+        #endif
+    }
+
     static let camera: Bool = {
-        ["photo", "coach", "strong", "search", "guide", "align", "ready", "target", "settings", "welcome", "exposure"].contains(name)
+        ["photo", "coach", "strong", "search", "guide", "align", "ready", "target", "settings", "about", "welcome", "exposure"].contains(name)
     }()
 }

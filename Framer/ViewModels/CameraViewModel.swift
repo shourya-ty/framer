@@ -15,8 +15,7 @@ final class CameraViewModel: ObservableObject {
                 pendingBias = nil
                 settingPending = false
                 cancelTimer()
-                zoomTask?.cancel()
-                zooming = false
+                cancelZoom()
             }
             refreshAnalysis()
         }
@@ -150,8 +149,8 @@ final class CameraViewModel: ObservableObject {
     var timerSeconds = 0
     private(set) var countdown: Int?
     private var timerTask: Task<Void, Never>?
-    private var zoomTask: Task<Void, Never>?
-    private var zoomRevision = 0
+    @ObservationIgnored private var zoomTask: Task<Void, Never>?
+    @ObservationIgnored private var zoomRequests = ZoomRequests()
     private var exposureRevision = 0
     private(set) var busy = false
     private(set) var editor: PhotoEditor?
@@ -211,7 +210,7 @@ final class CameraViewModel: ObservableObject {
         active && previewing && status == .running && frameMatches && !testing && file == nil
     }
     var canShoot: Bool {
-        viewfinderVisible && !busy && !importing && !zooming && hasCapacity &&
+        viewfinderVisible && !busy && !importing && hasCapacity &&
             message == nil && !explaining && (outputReady || countdown != nil)
     }
     private var frameMatches: Bool {
@@ -281,15 +280,28 @@ final class CameraViewModel: ObservableObject {
     }
 
     func observeLenses() async {
-        for await _ in camera.lensChanges {
+        for await change in camera.lensChanges {
             guard status == .running else { continue }
+            if change == .systemZoom {
+                zoomRequests.invalidate()
+                startZoomWorker()
+                let token = zoomRequests.revision
+                if let reading = await camera.zoomReading(), token == zoomRequests.revision {
+                    controls.zoom = reading.factor
+                }
+                continue
+            }
             refreshAnalysis()
+            let session = revision
+            let request = zoomRequests.revision
             let latest = await camera.controls()
-            guard status == .running else { continue }
+            guard status == .running, revision == session, latest.front == controls.front else { continue }
             let requested = controls.zoom
             controls = latest
+            if zoomRequests.revision != request || zoomRequests.pending != nil || zoomRequests.inFlight != nil {
+                controls.zoom = latest.scale.clamped(requested)
+            }
             if let undoChange, !undoChange.matches(latest) { self.undoChange = nil }
-            if zooming { controls.zoom = requested }
             if !controls.flashModes.contains(flash) { flash = .off }
             refreshAnalysis()
         }
@@ -712,6 +724,7 @@ final class CameraViewModel: ObservableObject {
                 guide = GuideSession()
                 if mode == .photo { mode = .coach }
                 #if targetEnvironment(simulator)
+                if StudioFixture.camera { controls = StudioFixture.controls }
                 if StudioFixture.name == "photo" { mode = .photo }
                 #endif
             } catch { message = error.localizedDescription }
@@ -725,6 +738,7 @@ final class CameraViewModel: ObservableObject {
     func returnToCamera() {
         guide = GuideSession()
         testImage = nil
+        controls = CameraControls()
         update(active: active)
     }
     #endif
@@ -745,33 +759,74 @@ final class CameraViewModel: ObservableObject {
     }
 
     func zoom(to factor: Double, ramp: Bool) {
-        guard status == .running, !busy, countdown == nil else { return }
+        guard !busy, !importing, countdown == nil, !settingPending, file == nil else { return }
         let target = controls.scale.clamped(factor)
-        guard abs(target - controls.zoom) > 0.0001 else { return }
-        if !zooming {
-            zooming = true
-            refreshAnalysis()
+        #if DEBUG && targetEnvironment(simulator)
+        if testing && StudioFixture.camera {
+            controls.zoom = target
+            return
         }
-        controls.zoom = target
-        zoomRevision += 1
-        let request = zoomRevision
+        #endif
+        guard status == .running, !testing, controls.scale.adjustable,
+              abs(target - controls.zoom) > 0.0001 || zooming else { return }
+        if !ramp { controls.zoom = target }
+        zoomRequests.submit(target, ramp: ramp, front: controls.front)
+        startZoomWorker()
+    }
+
+    private func cancelZoom() {
         zoomTask?.cancel()
-        zoomTask = Task {
-            do {
-                let actual = try await camera.zoom(to: target, ramp: ramp, request: request)
-                // Wait out frames that entered the camera pipeline during a zoom.
-                try await Task.sleep(for: .milliseconds(140))
-                if let actual { controls.zoom = actual }
-            } catch is CancellationError { return }
-            catch {
-                let latest = await camera.controls()
-                guard !Task.isCancelled else { return }
-                controls.zoom = latest.zoom
-                message = error.localizedDescription
+        zoomTask = nil
+        zoomRequests.invalidate()
+        zooming = false
+    }
+
+    private func startZoomWorker() {
+        guard zoomTask == nil else { return }
+        zooming = true
+        refreshAnalysis()
+        zoomTask = Task { await driveZoom() }
+    }
+
+    private func driveZoom() async {
+        var ramping = false
+        var settled = ContinuousClock.now
+        var lastInput = zoomRequests.revision
+        while !Task.isCancelled {
+            if lastInput != zoomRequests.revision {
+                lastInput = zoomRequests.revision
+                settled = .now
             }
-            guard !Task.isCancelled else { return }
-            zooming = false
-            refreshAnalysis()
+            if let request = zoomRequests.take() {
+                do {
+                    let reading = try await camera.zoom(request)
+                    if zoomRequests.finish(request), let reading {
+                        controls.zoom = reading.factor
+                        ramping = reading.ramping
+                    }
+                } catch {
+                    if zoomRequests.finish(request) { message = error.localizedDescription }
+                }
+                settled = .now
+            } else if ramping {
+                let reading = await camera.zoomReading()
+                guard !Task.isCancelled else { return }
+                if zoomRequests.pending == nil, let reading { controls.zoom = reading.factor }
+                ramping = reading?.ramping == true
+                settled = .now
+            } else if settled.duration(to: .now) >= .milliseconds(140) {
+                // Read back dynamic bounds and the actual lens once at rest.
+                let current = await camera.controls()
+                guard !Task.isCancelled else { return }
+                if zoomRequests.revision != lastInput { continue }
+                if current.front == controls.front { controls = current }
+                zoomTask = nil
+                zooming = false
+                refreshAnalysis()
+                return
+            }
+            // Keep only the newest input while a lock or frame interval is outstanding.
+            do { try await Task.sleep(for: .milliseconds(16)) } catch { return }
         }
     }
 
@@ -913,7 +968,7 @@ final class CameraViewModel: ObservableObject {
     }
 
     func switchCamera() {
-        guard active, status == .running, !busy, !hasPending, !importing, !zooming, controls.canSwitch, countdown == nil, !settingPending else { return }
+        guard active, status == .running, !busy, !hasPending, !importing, controls.canSwitch, countdown == nil, !settingPending else { return }
         busy = true
         status = .stopped
         guide = GuideSession()
@@ -941,6 +996,9 @@ final class CameraViewModel: ObservableObject {
         let start = CameraPerformance.now
         let intent = PhotoIntent(guided: target != nil, idea: target?.item.idea)
         let frame = geometry, behavior = preferences.behavior, flash = flash
+        let zoom = zoomRequests.captureFactor
+        let wasZooming = zooming
+        cancelZoom()
         busy = true
         captureInFlight = true
         acceptedTime = start
@@ -953,12 +1011,14 @@ final class CameraViewModel: ObservableObject {
         evaluationTask?.cancel()
         Task(priority: .userInitiated) {
             do {
-                var captured = try await camera.capture(flash: flash, geometry: frame, accepted: start)
+                var captured = try await camera.capture(flash: flash, geometry: frame, zoom: zoom, accepted: start)
+                if wasZooming, let before = captured.before, status == .running { controls.zoom = before.zoom }
                 captured.intent = intent
                 captured.geometry = frame
                 captureInFlight = false
                 await receive(captured, behavior: behavior, start: start)
             } catch {
+                if wasZooming, let reading = await camera.zoomReading(), status == .running { controls.zoom = reading.factor }
                 captureInFlight = false
                 acceptedTime = nil
                 busy = false

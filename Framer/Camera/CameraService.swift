@@ -42,8 +42,9 @@ actor CameraService {
         ?? AVCaptureDevice.default(.builtInUltraWideCamera, for: .video, position: .front)
     private var shot: PhotoCapture?
     private var lensObservation: NSKeyValueObservation?
-    nonisolated let lensChanges: AsyncStream<Void>
-    private let lensChanged: AsyncStream<Void>.Continuation
+    enum LensChange: Sendable { case constituent, systemZoom }
+    nonisolated let lensChanges: AsyncStream<LensChange>
+    private let lensChanged: AsyncStream<LensChange>.Continuation
     private var zoomRevision = 0
     private var exposureRevision = 0
     private var wantsCamera = false
@@ -145,7 +146,7 @@ actor CameraService {
                     // Close the frame gate immediately, before the main actor
                     // picks up the change and resets its subject history.
                     gate.withLock { $0.invalidate(viewport: $0.viewport, enabled: false) }
-                    changes.yield(())
+                    changes.yield(.constituent)
                 }
             }
             if !session.isRunning {
@@ -249,7 +250,7 @@ actor CameraService {
             let gate = settings
             let zoom = AVCaptureSystemZoomSlider(device: camera) { _ in
                 gate.withLock { $0.invalidate(viewport: $0.viewport, enabled: false) }
-                changes.yield(())
+                changes.yield(.systemZoom)
             }
             if session.canAddControl(zoom) {
                 session.setControlsDelegate(hardware, queue: .main)
@@ -262,6 +263,7 @@ actor CameraService {
         guard wantsCamera, shot == nil, let previous = device else { throw CameraError.unsupported }
         try storage.withLockUnchecked { session in
             guard session.isRunning, !session.isInterrupted else { throw CameraError.settingChanged }
+            try freezeZoom(previous, at: nil)
             lensObservation = nil
             session.beginConfiguration()
             if #available(iOS 18, *), session.supportsControls {
@@ -299,22 +301,48 @@ actor CameraService {
                               angles: angles)
     }
 
-    func zoom(to value: Double, ramp: Bool, request: Int) async throws -> Double? {
-        guard request > zoomRevision, !Task.isCancelled, wantsCamera, let device, shot == nil else { return nil }
-        zoomRevision = request
-        let factor = ZoomScale(device: device).clamped(value)
+    struct ZoomReading: Sendable {
+        let factor: Double
+        let ramping: Bool
+    }
+
+    func zoomReading() -> ZoomReading? {
+        guard wantsCamera, let device else { return nil }
+        return ZoomReading(factor: device.videoZoomFactor, ramping: device.isRampingVideoZoom)
+    }
+
+    func zoom(_ request: ZoomRequests.Request) throws -> ZoomReading? {
+        guard !Task.isCancelled, wantsCamera, let device, shot == nil,
+              request.front == (device.position == .front), request.id > zoomRevision else { return nil }
+        zoomRevision = request.id
+        try setZoom(device, to: request.factor, ramp: request.ramp)
+        return zoomReading()
+    }
+
+    private func freezeZoom(_ device: AVCaptureDevice, at factor: Double?) throws {
+        if let factor {
+            try setZoom(device, to: factor, ramp: false)
+        } else if device.isRampingVideoZoom {
+            try device.lockForConfiguration()
+            defer { device.unlockForConfiguration() }
+            device.cancelVideoZoomRamp()
+        }
+    }
+
+    private func setZoom(_ device: AVCaptureDevice, to value: Double, ramp: Bool) throws {
+        func limitedFactor() -> Double {
+            min(device.maxAvailableVideoZoomFactor, max(device.minAvailableVideoZoomFactor, value))
+        }
+        guard device.isRampingVideoZoom || abs(device.videoZoomFactor - limitedFactor()) > 0.0001 else { return }
         try device.lockForConfiguration()
+        defer { device.unlockForConfiguration() }
+        let factor = limitedFactor()
         if ramp {
             device.ramp(toVideoZoomFactor: factor, withRate: 5)
         } else {
-            // Direct manipulation follows the fingers and supersedes any preset ramp.
+            if device.isRampingVideoZoom { device.cancelVideoZoomRamp() }
             device.videoZoomFactor = factor
         }
-        device.unlockForConfiguration()
-        while ramp && device.isRampingVideoZoom && wantsCamera && request == zoomRevision {
-            try await Task.sleep(for: .milliseconds(25))
-        }
-        return request == zoomRevision ? device.videoZoomFactor : nil
     }
 
     // Never suspend with a configuration lock held. A missing completion
@@ -375,11 +403,14 @@ actor CameraService {
         }
     }
 
-    func capture(flash: AVCaptureDevice.FlashMode, geometry: CameraGeometry, accepted: Double) async throws -> CapturedFile {
+    func capture(flash: AVCaptureDevice.FlashMode, geometry: CameraGeometry, zoom: Double?,
+                 accepted: Double) async throws -> CapturedFile {
         guard wantsCamera, storage.withLock({ $0.isRunning && !$0.isInterrupted }), shot == nil
         else { throw CameraError.captureFailed }
         guard photos.captureReadiness == .ready else { throw CameraError.captureFailed }
         guard geometry.apply(to: photos.connection(with: .video)) else { throw CameraError.unsupported }
+        // No actor suspension between committing the last scrub and submitting this shot.
+        if let device { try freezeZoom(device, at: zoom) }
         let snapshot = CameraPerformance.Interval("Pre-shot controls")
         let before = controls()
         snapshot.end(.controls)

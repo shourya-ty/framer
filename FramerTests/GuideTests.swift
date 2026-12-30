@@ -144,6 +144,32 @@ extension GuideTests {
         XCTAssertEqual(try XCTUnwrap(FramingTarget(shot, zoom: 1)).match(gray, zoom: 1).cue, .lost)
     }
 
+    func testDialAcrossLensBoundaryPreservesPinAndRequiresFreshRegistration() throws {
+        let scale = ZoomScale(bounds: 1...12, switchFactors: [2, 6], wideIndex: 1)
+        let dial = ZoomDial(scale: scale)
+        let shot = try idea(CGRect(x: 0.1, y: 0.1, width: 0.8, height: 0.8))
+        var session = GuideSession()
+        session.pin(shot, zoom: 1.6)
+        let target = try XCTUnwrap(session.target)
+        let grid = try XCTUnwrap(LumaGrid(shot.preview))
+        let aligned = dial.factor(from: 1.6, drag: -dial.offset(of: target.desiredZoom, from: 1.6))
+        XCTAssertEqual(aligned, 2, accuracy: 1e-8)
+        for _ in 0..<2 { session.observe(target.match(grid, zoom: aligned)) }
+        XCTAssertEqual(session.phase, .ready)
+        session.invalidate()
+        let overzoom = dial.factor(from: aligned, drag: -ZoomDial.octave)
+        session.observe(target.match(grid, zoom: overzoom))
+        XCTAssertEqual(session.phase, .lost)
+        session.consider([try idea()], zoom: overzoom, still: true)
+        XCTAssertEqual(session.target?.item.id, shot.id)
+        XCTAssertEqual(session.target?.initialZoom, 1.6)
+        session.invalidate()
+        session.observe(target.match(grid, zoom: aligned))
+        XCTAssertEqual(session.phase, .refining)
+        session.observe(target.match(grid, zoom: aligned))
+        XCTAssertEqual(session.phase, .ready)
+    }
+
     func testOpticsUseHardwareBoundsAndNativePresets() {
         let scale = ZoomScale(bounds: 1...10, switchFactors: [2, 6], wideIndex: 1, nativeCrops: [4])
         let limits = GuideOptics(zoom: scale.wide, bounds: scale.bounds, presets: scale.presets)

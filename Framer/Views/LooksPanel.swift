@@ -24,7 +24,7 @@ struct LooksPanel: View {
                             LookTile(editor: editor, idea: nil)
                             Text(editor.photo.framed ? "Keep this frame." : report.keep)
                         } else if editor.analysisFailed {
-                            Text("Looks unavailable. Try Edit.")
+                            Text("Looks aren’t available. Try Edit.")
                         } else {
                             ProgressView().controlSize(.small)
                             Text("Preparing looks…")
@@ -163,7 +163,7 @@ struct LooksBrowser: View {
                         if !creative.isEmpty {
                             row("Creative looks", ideas: creative, original: fixes.isEmpty)
                         }
-                        Text("Available looks depend on the photograph. Manual adjustments stay fixed when you switch. Choosing the original clears all edits.")
+                        Text("Switching looks keeps your manual adjustments. Choosing the original clears all edits.")
                             .font(.footnote).foregroundStyle(Color.quiet)
                     }
                 }.padding(20)
