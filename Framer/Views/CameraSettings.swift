@@ -75,13 +75,15 @@ struct CameraHelp: View {
                 }
             }
             Section("Controls") {
-                Text("Tap a mode or swipe the mode names. Tap to focus, pinch to zoom or use ± to adjust brightness.")
+                Text("Tap or swipe the modes. Tap to focus, pinch to zoom or use ± for brightness. Open the options menu for the timer and grid.")
                 Text("Hold a detected subject in Coach to track its framing. This leaves camera focus independent. Tap a tip to learn why.")
                 Text("In Guide, tap the reference to enlarge it or Skip to keep looking. Apply suggested zoom yourself. Shoot whenever you like.")
             }
             Section("Review") {
-                Text("Looks shows the options that suit this photo. A star marks a recommendation. Hold the photo or tap Compare to see the original.")
-                Text("In Adjust or Crop, drag the scale. Tap − or + for a fine change. Double-tap the scale to reset one value.")
+                Text("Tap the photo to hide or show controls. Hold to see the full original, or choose Compare original in the options menu.")
+                Text("Tap a starred preview to try it. Open Looks to swipe through treatments. Select one to adjust its strength.")
+                Text("Edit opens Light, Color and Crop. Drag the ruler, use − or + for one step or double-tap to reset a value. The chevron goes back.")
+                Text("Review options include photo details, all looks and Reset all. Use Undo to reverse a change.")
                 Text("The original keeps the whole file. Framed and edited copies are SDR JPEGs. Use Save Both to keep the source and your edit.")
             }
         }

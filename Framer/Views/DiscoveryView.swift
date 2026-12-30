@@ -29,7 +29,7 @@ struct CoachMessage: Identifiable {
             principle = value.why
         } else {
             // A promising verdict alone doesn't justify an interruption.
-            guard value.strength?.technique.placementOnly != true,
+            guard let strength = value.strength, !strength.technique.placementOnly,
                   !value.explanation.isEmpty, !value.why.isEmpty else { return nil }
             title = value.explanation
             detail = value.why

@@ -1,36 +1,41 @@
 import SwiftUI
 
-enum ReviewSection: String, CaseIterable {
-    case looks = "Looks", adjust = "Adjust", crop = "Crop"
+enum ReviewSection: Equatable {
+    case review, looks, tools, adjustment(EditGroup)
 }
 
 struct EditingWorkspace {
-    var section = ReviewSection.looks
-    private(set) var group = EditGroup.light
+    private(set) var section = ReviewSection.review
     private var chosen: [EditGroup: EditControl] = [:]
     var compare = false
+    var immersive = false
 
-    var currentGroup: EditGroup { section == .crop ? .crop : group }
-    var control: EditControl { chosen[currentGroup] ?? currentGroup.controls[0] }
+    var currentGroup: EditGroup? {
+        if case let .adjustment(group) = section { return group }
+        return nil
+    }
+
+    var control: EditControl? {
+        guard let group = currentGroup else { return nil }
+        return chosen[group] ?? group.controls.first
+    }
 
     mutating func open(_ section: ReviewSection) {
         self.section = section
         compare = false
     }
 
-    mutating func select(_ group: EditGroup) {
-        if group == .crop { open(.crop); return }
-        open(.adjust)
-        self.group = group
-    }
-
     mutating func select(_ control: EditControl) {
-        guard currentGroup.controls.contains(control) else { return }
-        chosen[currentGroup] = control
+        guard let group = currentGroup, group.controls.contains(control) else { return }
+        chosen[group] = control
         compare = false
     }
 
-    var isManual: Bool { section != .looks }
+    mutating func back() {
+        if immersive { immersive = false }
+        else if compare { compare = false }
+        else { open(currentGroup == nil ? .review : .tools) }
+    }
 }
 
 struct RulerScale {
@@ -177,6 +182,28 @@ private extension EditControl {
     }
 }
 
+struct ReviewTool: View {
+    let title: String
+    let symbol: String
+    var changed = false
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 6) {
+                Image(systemName: symbol).font(.title3.weight(.medium))
+                    .overlay(alignment: .topTrailing) {
+                        if changed { Circle().fill(Color.signal).frame(width: 5, height: 5).offset(x: 7) }
+                    }
+                Text(title).font(Studio.caption).lineLimit(1).minimumScaleFactor(0.72)
+            }
+            .frame(maxWidth: .infinity, minHeight: 58)
+            .contentShape(Rectangle())
+        }
+        .accessibilityValue(changed ? "Modified" : "")
+    }
+}
+
 struct AdjustmentPanel: View {
     let editor: PhotoEditor
     @Binding var workspace: EditingWorkspace
@@ -184,70 +211,64 @@ struct AdjustmentPanel: View {
     @Environment(\.accessibilityReduceMotion) private var reduced
 
     var body: some View {
-        let control = workspace.control
-        let value = editor.history.current[control]
-        VStack(spacing: 1) {
-            HStack(spacing: 12) {
-                if workspace.section == .adjust {
-                    ForEach([EditGroup.light, .color], id: \.self) { group in
-                        Button { workspace.select(group) } label: {
-                            SectionTitle(title: group.rawValue, selected: workspace.group == group)
+        if let group = workspace.currentGroup, let control = workspace.control {
+            let value = editor.history.current[control]
+            VStack(spacing: 2) {
+                HStack(spacing: 0) {
+                    back
+                    ForEach(group.controls, id: \.self) { item in
+                        Button { workspace.select(item) } label: {
+                            ToolIcon(name: item.symbol, active: item == control)
+                                .background {
+                                    if item == control { Circle().fill(.white.opacity(0.12)).padding(3) }
+                                }
+                                .overlay(alignment: .bottom) {
+                                    if editor.history.current[item] != 0 {
+                                        Circle().fill(Color.paper).frame(width: 4, height: 4)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity)
+                                .contentShape(Rectangle())
                         }
-                        .accessibilityAddTraits(group == workspace.group ? .isSelected : [])
+                        .accessibilityLabel(item.rawValue)
+                        .accessibilityValue(item.spokenValue(editor.history.current[item]))
+                        .accessibilityAddTraits(item == control ? .isSelected : [])
                     }
-                } else {
-                    Label("Crop & straighten", systemImage: "crop.rotate")
-                        .font(Studio.cue).lineLimit(1).minimumScaleFactor(0.7)
                 }
-                Spacer(minLength: 0)
-                Button { editor.history.reset() } label: {
-                    Text("Reset all").font(.footnote).frame(minHeight: Studio.touch).contentShape(Rectangle())
+                HStack(spacing: 10) {
+                    Text(control.rawValue).font(Studio.cue)
+                    Button { editor.history.adjust(control, to: 0) } label: {
+                        Text(control.display(value)).font(Studio.value).foregroundStyle(Color.signal)
+                            .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("Reset \(control.rawValue)")
+                    .accessibilityValue(control.spokenValue(value))
                 }
-                    .disabled(editor.history.current == EditRecipe())
+                .lineLimit(1).minimumScaleFactor(0.75)
+                AdjustmentRuler(title: control.rawValue, scale: RulerScale(range: control.range, step: control.step),
+                                value: value, display: control.spokenValue(value), haptics: haptics,
+                                edit: { editor.history.adjust(control, to: $0) }, history: editor.trackDrag)
+                    .id(control)
             }
-            .padding(.horizontal, Studio.gutter)
+            .padding(.horizontal, 8)
+            .animation(Studio.motion(reduced), value: control)
+        } else {
             HStack(spacing: 0) {
-                ForEach(workspace.currentGroup.controls, id: \.self) { item in
-                    let selected = control == item
-                    let changed = editor.history.current[item] != 0
-                    Button { workspace.select(item) } label: {
-                        ToolIcon(name: item.symbol, active: selected)
-                            .background { if selected { Circle().fill(.white.opacity(0.12)).padding(3) } }
-                            .overlay(alignment: .bottom) {
-                                if changed { Circle().fill(Color.paper).frame(width: 4, height: 4) }
-                            }
-                            .frame(maxWidth: .infinity)
+                back
+                ForEach(EditGroup.allCases, id: \.self) { group in
+                    ReviewTool(title: group.rawValue, symbol: group == .light ? "sun.max" :
+                                group == .color ? "paintpalette" : "crop",
+                               changed: group.controls.contains { editor.history.current[$0] != 0 }) {
+                        workspace.open(.adjustment(group))
                     }
-                    .accessibilityLabel(item.rawValue)
-                    .accessibilityValue(item.spokenValue(editor.history.current[item]))
-                    .accessibilityAddTraits(selected ? .isSelected : [])
                 }
-            }.padding(.horizontal, Studio.gutter)
-            HStack(spacing: 10) {
-                Menu {
-                    ForEach(workspace.currentGroup.controls, id: \.self) { item in
-                        Button(item.rawValue) { workspace.select(item) }
-                    }
-                } label: {
-                    HStack(spacing: 5) {
-                        Text(control.rawValue)
-                        Image(systemName: "chevron.down").font(.caption2)
-                    }.font(Studio.cue).frame(minHeight: Studio.touch)
-                }
-                Button { editor.history.adjust(control, to: 0) } label: {
-                    Text(control.display(value))
-                        .frame(minWidth: 44, minHeight: 44).font(Studio.value).foregroundStyle(Color.signal)
-                        .contentShape(Rectangle())
-                }
-                .accessibilityLabel("Reset \(control.rawValue)")
-                .accessibilityValue(control.spokenValue(value))
-            }.lineLimit(1).minimumScaleFactor(0.75)
-            AdjustmentRuler(title: control.rawValue, scale: RulerScale(range: control.range, step: control.step),
-                            value: value, display: control.spokenValue(value), haptics: haptics,
-                            edit: { editor.history.adjust(control, to: $0) }, history: editor.trackDrag)
-                .id(control)
+            }
+            .padding(.horizontal, 8)
         }
-        .buttonStyle(.plain)
-        .animation(Studio.motion(reduced), value: control)
+    }
+
+    private var back: some View {
+        Button { workspace.back() } label: { ToolIcon(name: "chevron.left") }
+            .accessibilityLabel(workspace.currentGroup == nil ? "Back to review" : "Back to tools")
     }
 }

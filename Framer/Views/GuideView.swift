@@ -52,8 +52,11 @@ struct GuidePanel: View {
                             .contentShape(Rectangle())
                     }
                     .accessibilityLabel("Enlarge suggested photo")
+                    .accessibilityHint(target.item.intent)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(target.item.intent).font(Studio.caption).foregroundStyle(Color.quiet)
+                        if display.session.phase == .found || display.still {
+                            Text(target.item.intent).font(Studio.caption).foregroundStyle(Color.quiet)
+                        }
                         direction(display).font(Studio.cue)
                     }
                     .lineLimit(1).minimumScaleFactor(0.72)
@@ -104,7 +107,7 @@ struct GuidePanel: View {
 
     @ViewBuilder private func direction(_ display: GuideDisplay) -> some View {
         if display.ready {
-            Label("Ready to capture", systemImage: "checkmark.circle.fill").foregroundStyle(Color.signal)
+            Text("Ready to capture").foregroundStyle(Color.signal)
         } else if display.still {
             Text("Suggested view")
         } else if model.zooming {
@@ -124,7 +127,7 @@ struct GuidePanel: View {
         } else if display.session.phase == .found {
             Text("Frame this view")
         } else {
-            Label(display.cue.rawValue, systemImage: display.cue.symbol)
+            Text(display.cue.rawValue)
         }
     }
 }

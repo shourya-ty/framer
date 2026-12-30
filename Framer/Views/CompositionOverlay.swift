@@ -26,10 +26,10 @@ struct CompositionOverlay: View {
                     }
                 }
             }
-            if model.coaching, let subject = model.tracker.current {
+            if model.coaching, !model.selecting, let subject = model.tracker.current {
                 let locked = model.tracker.locked
                 let frame = subject.box.applying(CGAffineTransform(scaleX: size.width, y: size.height))
-                let compact = !locked && !model.selecting && max(frame.width, frame.height) > 148
+                let compact = !locked && max(frame.width, frame.height) > 148
                 FrameMarks(color: locked ? .signal : .white.opacity(0.9),
                            length: locked ? 13 : 9, weight: locked ? 2 : 1.3)
                     .frame(width: compact ? 30 : frame.width, height: compact ? 30 : frame.height)

@@ -41,26 +41,69 @@ final class InterfaceTests: XCTestCase {
 
     func testSectionsRestoreEachControlWithoutCarryingComparison() {
         var panel = EditingWorkspace()
-        XCTAssertEqual(panel.section, .looks)
-        XCTAssertFalse(panel.isManual)
-        panel.select(.color)
+        XCTAssertEqual(panel.section, .review)
+        XCTAssertNil(panel.control)
+        panel.open(.tools)
+        XCTAssertNil(panel.control)
+        panel.open(.adjustment(.color))
         panel.select(.vibrance)
         panel.compare = true
-        panel.open(.crop)
+        panel.open(.adjustment(.crop))
         XCTAssertFalse(panel.compare)
         panel.select(.bottom)
         panel.select(.exposure)
         XCTAssertEqual(panel.control, .bottom)
-        panel.open(.adjust)
+        panel.open(.adjustment(.color))
         XCTAssertEqual(panel.control, .vibrance)
-        panel.select(.light)
+        panel.open(.adjustment(.light))
         panel.select(.blackPoint)
         panel.open(.looks)
-        panel.open(.adjust)
+        panel.open(.adjustment(.light))
         XCTAssertEqual(panel.control, .blackPoint)
-        panel.select(.crop)
+        panel.open(.adjustment(.crop))
         XCTAssertEqual(panel.control, .bottom)
         XCTAssertEqual(Set(EditGroup.allCases.flatMap(\.controls)), Set(EditControl.allCases))
+    }
+
+    func testImmersionAndComparisonReturnToTheSameTool() {
+        var panel = EditingWorkspace()
+        panel.open(.tools)
+        panel.open(.adjustment(.light))
+        XCTAssertEqual(panel.control, .exposure)
+        panel.select(.shadows)
+        panel.compare = true
+        panel.immersive = true
+        panel.back()
+        XCTAssertFalse(panel.immersive)
+        XCTAssertTrue(panel.compare)
+        panel.back()
+        XCTAssertFalse(panel.compare)
+        XCTAssertEqual(panel.control, .shadows)
+        panel.back()
+        XCTAssertEqual(panel.section, .tools)
+        panel.back()
+        XCTAssertEqual(panel.section, .review)
+        panel.open(.looks)
+        panel.back()
+        XCTAssertEqual(panel.section, .review)
+    }
+
+    func testSaveOffersAChoiceOnlyWhenBothOriginalAndCopyArePossible() {
+        for state in [OriginalState.unsaved, .failed, .saving, .saved, .existing] {
+            for framed in [false, true] {
+                for edited in [false, true] {
+                    let save = SavePresentation(state: state, framed: framed, edited: edited)
+                    if state == .saving {
+                        XCTAssertNil(save.route)
+                    } else if edited || framed {
+                        XCTAssertEqual(save.route, state.canSave ? .choose : .copy)
+                        if state.protected { XCTAssertEqual(save.action, edited ? "Save Edited" : "Save Framed") }
+                    } else {
+                        XCTAssertEqual(save.route, state.canSave ? .original : nil)
+                    }
+                }
+            }
+        }
     }
 
     func testEveryRulerTracksDirectionQuantizationAndBounds() {
@@ -145,7 +188,8 @@ final class InterfaceTests: XCTestCase {
         for state in [OriginalState.saved, .existing] {
             XCTAssertNil(SavePresentation(state: state, framed: false, edited: false).action)
             let edit = SavePresentation(state: state, framed: true, edited: true)
-            XCTAssertEqual(edit.action, "Export…")
+            XCTAssertEqual(edit.route, .copy)
+            XCTAssertEqual(edit.action, "Save Edited")
             XCTAssertTrue(edit.disclosure.contains("SDR JPEG"))
             XCTAssertFalse(edit.disclosure.contains("discards"))
         }
@@ -155,7 +199,10 @@ final class InterfaceTests: XCTestCase {
         for edited in [false, true] {
             let copy = SavePresentation(state: .unsaved, framed: true, edited: edited)
             XCTAssertEqual(copy.copyTitle, edited ? "Save Edited" : "Save Framed")
+            XCTAssertTrue(copy.originalWarning.contains(copy.copyTitle))
             XCTAssertTrue(copy.disclosure.contains("discards the unsaved original"))
+            XCTAssertTrue(copy.copyDetails.contains("SDR JPEG"))
+            XCTAssertTrue(copy.disclosure.contains("HDR"))
         }
     }
 

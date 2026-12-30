@@ -3,116 +3,84 @@ import SwiftUI
 struct LooksPanel: View {
     let editor: PhotoEditor
     let haptics: Bool
-    let comparing: Bool
-    let browse: () -> Void
+    let back: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduced
 
     var body: some View {
         VStack(spacing: 4) {
-            if let report = editor.report {
-                controls(report)
-                    .padding(.horizontal, Studio.gutter)
-                    .frame(height: 44)
-                if !report.options.isEmpty {
-                    gallery(report)
-                    if editor.history.current.style != nil && editor.trying == nil {
-                        let amount = editor.history.current.amount
-                        AdjustmentRuler(title: "Look intensity", scale: RulerScale(range: 0...100, step: 1, neutral: 100),
-                            value: amount * 100, display: amount.formatted(.percent), haptics: haptics,
-                            edit: { editor.history.intensity($0 / 100) }, history: editor.trackDrag)
-                        .id(editor.history.current.style)
-                    } else {
-                        Text(editor.history.current.hasOverrides ? "Manual values stay fixed across looks." :
-                                editor.trying != nil ? "Hold the photo to compare." : "Tap a look to adjust its strength.")
-                            .font(Studio.caption).foregroundStyle(Color.quiet)
-                            .lineLimit(1).minimumScaleFactor(0.75)
-                            .frame(height: 46)
+            HStack(spacing: 4) {
+                Button(action: back) { ToolIcon(name: "chevron.left") }
+                    .accessibilityLabel("Back to review")
+                if let report = editor.report, !report.options.isEmpty {
+                    GeometryReader { proxy in
+                        let slots = max(2, min(4, Int((proxy.size.width + 8) / 82)))
+                        let width = min(96, (proxy.size.width + 8) / CGFloat(slots) - 8)
+                        gallery(report, width: width)
                     }
-                }
-            } else {
-                HStack {
-                    if !editor.analysisFailed { ProgressView().controlSize(.small) }
-                    Text(editor.analysisFailed ? "Looks unavailable. Try Adjust or Crop." :
-                            editor.preparing ? "Preparing adjustments…" : "Checking light and color…")
-                        .font(.footnote).foregroundStyle(Color.quiet)
+                    .frame(height: 90).padding(.trailing, 10)
+                } else {
+                    HStack(spacing: Studio.gap) {
+                        if let report = editor.report {
+                            LookTile(editor: editor, idea: nil)
+                            Text(editor.photo.framed ? "Keep this frame." : report.keep)
+                        } else if editor.analysisFailed {
+                            Text("Looks unavailable. Try Edit.")
+                        } else {
+                            ProgressView().controlSize(.small)
+                            Text("Preparing looks…")
+                        }
+                    }
+                    .font(.footnote).foregroundStyle(Color.quiet)
+                    .frame(maxWidth: .infinity, minHeight: 72)
                 }
             }
+            .padding(.leading, 6)
+            if let style = editor.history.current.style {
+                let amount = editor.history.current.amount
+                HStack(spacing: 0) {
+                    Text(amount.formatted(.percent.precision(.fractionLength(0))))
+                        .font(Studio.value).foregroundStyle(Color.signal)
+                        .frame(width: 63).lineLimit(1).minimumScaleFactor(0.72)
+                        .accessibilityHidden(true)
+                    AdjustmentRuler(title: "Look intensity", scale: RulerScale(range: 0...100, step: 1, neutral: 100),
+                                    value: amount * 100, display: amount.formatted(.percent), haptics: haptics,
+                                    edit: { editor.history.intensity($0 / 100) }, history: editor.trackDrag)
+                        .id(style)
+                }.padding(.horizontal, 6)
+            }
         }
-        .buttonStyle(.plain)
         .animation(Studio.motion(reduced), value: editor.history.current.style)
         .sensoryFeedback(.selection, trigger: editor.history.current.style) { _, _ in haptics }
     }
 
-    private func controls(_ report: EditReport) -> some View {
-        let current = editor.history.current
-        return HStack(spacing: 10) {
-            if let trying = editor.trying {
-                Button { editor.trying = nil } label: {
-                    Text("Cancel").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
-                }
-                Spacer(minLength: 0)
-                Text(trying.goal.rawValue).foregroundStyle(Color.quiet)
-                Spacer(minLength: 0)
-                Button("Apply", action: editor.apply).buttonStyle(StudioAction()).disabled(!editor.ready || comparing)
-            } else {
-                if let style = current.style {
-                    Text(style.rawValue + "  " + current.amount.formatted(.percent.precision(.fractionLength(0))))
-                        .monospacedDigit()
-                } else if current.hasOverrides {
-                    Button { editor.history.reset() } label: {
-                        Text("Reset adjustments").frame(minHeight: Studio.touch).contentShape(Rectangle())
-                    }
-                } else if let pick = report.recommendation {
-                    Button { editor.preview(pick) } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "star.fill").font(.caption2).foregroundStyle(Color.signal)
-                            Text(pick.goal.corrective ? "Suggested fix" : "Creative pick")
-                            Text("Preview").foregroundStyle(Color.signal)
-                        }
-                        .frame(minHeight: Studio.touch)
-                    }
-                    .accessibilityLabel("Preview recommended \(pick.goal.rawValue)")
-                } else {
-                    Text(editor.photo.framed ? "Keep this frame." : report.keep).foregroundStyle(Color.quiet)
-                }
-                Spacer(minLength: 0)
-                if !report.options.isEmpty {
-                    Button(action: browse) {
-                        Label("All looks", systemImage: "square.grid.2x2")
-                            .frame(minHeight: Studio.touch)
-                    }.accessibilityLabel("Browse all available looks")
-                }
-            }
-        }
-        .font(.footnote.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.72)
-    }
-
-    private func gallery(_ report: EditReport) -> some View {
-        HStack(spacing: 10) {
-            LookTile(editor: editor, idea: nil)
+    private func gallery(_ report: EditReport, width: CGFloat) -> some View {
+        HStack(spacing: 8) {
+            LookTile(editor: editor, idea: nil, width: width)
             ScrollViewReader { scroll in
                 ScrollView(.horizontal) {
-                    LazyHStack(spacing: 10) {
+                    LazyHStack(spacing: 8) {
                         ForEach(report.options) { look in
-                            LookTile(editor: editor, idea: look).id(look.goal)
+                            LookTile(editor: editor, idea: look, width: width).id(look.goal)
                         }
-                    }.padding(.trailing, 12)
+                    }.scrollTargetLayout()
                 }
                 .scrollIndicators(.automatic)
+                .scrollTargetBehavior(.viewAligned)
                 .onChange(of: editor.request.recipe.style, initial: true) { _, goal in
                     if let goal { withAnimation(Studio.motion(reduced)) { scroll.scrollTo(goal, anchor: .center) } }
                 }
             }
         }
-        .padding(.leading, Studio.gutter).frame(height: 86)
-        .disabled(editor.trying != nil)
+        .frame(height: 90)
     }
 }
 
-private struct LookTile: View {
+struct LookTile: View {
     let editor: PhotoEditor
     let idea: EditSuggestion?
+    var width: CGFloat = 84
     var expanded = false
+    var preview = false
     var close: (() -> Void)?
     @State private var image: CGImage?
     @State private var loaded: PhotoEditor.Request?
@@ -125,12 +93,13 @@ private struct LookTile: View {
         let name = idea?.goal.rawValue ?? (editor.photo.framed ? "As framed" : "Original")
         let recommended = idea != nil && editor.report?.recommendation?.goal == idea?.goal
         return Button {
-            editor.choose(idea)
+            if preview, let idea { editor.preview(idea) }
+            else { editor.choose(idea) }
             close?()
         } label: {
             VStack(spacing: 5) {
                 Color.white.opacity(0.065)
-                    .frame(width: expanded ? nil : 84, height: expanded ? 112 : 58)
+                    .frame(width: expanded ? nil : width, height: expanded ? 112 : preview ? 46 : 58)
                     .overlay {
                         if let image, loaded == work {
                             Image(decorative: image, scale: 1).resizable()
@@ -149,19 +118,19 @@ private struct LookTile: View {
                             .frame(width: 19, height: 19).background(.black.opacity(0.78), in: Circle()).padding(4)
                     }
                 }
-                Text(name).font(Studio.caption).lineLimit(1).minimumScaleFactor(0.7)
-                    .frame(width: expanded ? nil : 84)
+                Text(preview ? "Preview" : name).font(Studio.caption).lineLimit(1).minimumScaleFactor(0.7)
+                    .frame(width: expanded ? nil : width)
                     .frame(maxWidth: .infinity)
                     .foregroundStyle(selected ? Color.signal : .paper)
             }
-            .frame(width: expanded ? nil : 84)
+            .frame(width: expanded ? nil : width)
             .contentShape(Rectangle())
             .animation(Studio.motion(reduced), value: selected)
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(recommended ? "\(name), recommended" : name)
+        .accessibilityLabel(preview ? "Preview recommended \(name)" : recommended ? "\(name), recommended" : name)
         .accessibilityAddTraits(selected ? .isSelected : [])
-        .accessibilityHint(idea == nil ? "Clear all edits" : "Select this look")
+        .accessibilityHint(preview ? "Try without applying" : idea == nil ? "Clear all edits" : "Select this look")
         .task(id: work, priority: .utility) {
             guard loaded != work else { return }
             let thumb = try? await editor.thumbnails.thumbnail(editor.photo, recipe: recipe)

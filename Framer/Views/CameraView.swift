@@ -249,8 +249,10 @@ struct CameraView: View {
             } else {
                 flashMenu
                 Spacer(minLength: 0)
-                timerMenu
-                Spacer(minLength: 0)
+                if model.timerSeconds > 0 {
+                    timerMenu
+                    Spacer(minLength: 0)
+                }
                 Menu {
                     Picker("Frame", selection: $model.preferences.aspect) {
                         ForEach(PhotoAspect.allCases, id: \.self) { Text($0.rawValue).tag($0) }
@@ -272,13 +274,11 @@ struct CameraView: View {
                     .disabled(model.settingPending || model.busy || model.zooming || model.countdown != nil)
                 Spacer(minLength: 0)
             }
-            Button { model.preferences.grid.toggle() } label: {
-                ToolIcon(name: model.grid ? "grid.circle.fill" : "grid", active: model.grid)
-            }
-            .accessibilityLabel("Thirds grid")
-            .accessibilityValue(model.grid ? "On" : "Off")
-            Spacer(minLength: 0)
             Menu {
+                if !model.testing || StudioFixture.camera {
+                    timerPicker.pickerStyle(.menu)
+                }
+                Toggle("Thirds grid", systemImage: "grid", isOn: $model.preferences.grid)
                 Button("Camera settings", systemImage: "gearshape") { settings = true }
                 Button("Choose photo…", systemImage: "photo.on.rectangle") { picking = true }
                 Toggle("Diagnostics", isOn: $model.diagnostics)
@@ -322,23 +322,27 @@ struct CameraView: View {
         .accessibilityValue(model.flash == .auto ? "Auto" : model.flash == .on ? "On" : "Off")
     }
 
+    private var timerPicker: some View {
+        Picker("Self-timer", selection: $model.timerSeconds) {
+            Text("Off").tag(0)
+            Text("3 seconds").tag(3)
+            Text("10 seconds").tag(10)
+        }
+    }
+
     private var timerMenu: some View {
         Menu {
-            Picker("Self-timer", selection: $model.timerSeconds) {
-                Text("Off").tag(0)
-                Text("3 seconds").tag(3)
-                Text("10 seconds").tag(10)
-            }
+            timerPicker
         } label: {
             HStack(spacing: 2) {
                 Image(systemName: "timer")
-                if model.timerSeconds > 0 { Text("\(model.timerSeconds)").font(.caption.bold()) }
+                Text("\(model.timerSeconds)").font(.caption.bold())
             }
-            .foregroundStyle(model.timerSeconds == 0 ? .white : Color.signal)
+            .foregroundStyle(Color.signal)
             .frame(minWidth: 44, minHeight: 44)
         }
         .accessibilityLabel("Self-timer")
-        .accessibilityValue(model.timerSeconds == 0 ? "Off" : "\(model.timerSeconds) seconds")
+        .accessibilityValue("\(model.timerSeconds) seconds")
         .disabled(model.countdown != nil || model.busy)
     }
 
@@ -403,7 +407,10 @@ struct CameraView: View {
             }
             if model.grid && model.target == nil { ThirdsGrid().allowsHitTesting(false) }
             if model.mode == .guide { GuideOverlay(model: model) }
-            if model.coaching || model.diagnostics { CompositionOverlay(model: model) }
+            if model.diagnostics || (model.coaching && (model.selecting || model.tracker.locked ||
+                (model.suggestion == nil && focusPoint == nil && !exposureOpen))) {
+                CompositionOverlay(model: model)
+            }
             ViewfinderGestures(model: model, focus: acquireFocus)
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("Viewfinder")
@@ -439,7 +446,8 @@ struct CameraView: View {
     }
 
     private var lensesBelow: Bool {
-        model.mode == .photo && !introduction && model.hint == nil && model.countdown == nil
+        (model.mode == .photo || (model.coaching && exposureOpen)) &&
+            !model.selecting && !introduction && model.hint == nil && model.countdown == nil
     }
 
     @ViewBuilder private var opticalOverlay: some View {

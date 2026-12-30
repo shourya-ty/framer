@@ -2,7 +2,7 @@
 
 Follow one tap through the capture path, then follow one frame through the coaching path. They share a camera but have different latency, quality and ownership requirements. The [README](../README.md) covers setup, commands and the device checklist.
 
-The sections below follow the development history. Start with [Stage 8](#stage-8--camera-and-editing-interface) for the interface and interaction model, [Stage 7.5](#stage-75--camera-performance-and-responsiveness) for the current camera lifecycle and timings, [Stage 7](#stage-7--everyday-camera) for orientation and workflows, [Stage 6.5](#stage-65--creative-intelligence-and-editing-refinement) for creative review and the matched evaluation, [Stage 6](#stage-6--intelligent-photo-review-and-editing) for review and export, [Stage 5](#stage-5--intelligent-capture) for camera settings or [Stage 4](#stage-4--guided-photography) for framing and the model experiment. Earlier sections describe the behavior of each historical build.
+The sections below follow the development history. Start with [Stage 8.1](#stage-81--interface-simplification) for current controls, [Stage 8](#stage-8--camera-and-editing-interface) for the visual design, [Stage 7.5](#stage-75--camera-performance-and-responsiveness) for the current camera lifecycle and timings, [Stage 7](#stage-7--everyday-camera) for orientation and workflows, [Stage 6.5](#stage-65--creative-intelligence-and-editing-refinement) for creative review and the matched evaluation, [Stage 6](#stage-6--intelligent-photo-review-and-editing) for review and export, [Stage 5](#stage-5--intelligent-capture) for camera settings or [Stage 4](#stage-4--guided-photography) for framing and the model experiment. Earlier sections describe the behavior of each historical build.
 
 ## Stage 1 — Capture
 
@@ -788,3 +788,53 @@ The same ordered local inputs produced the following matches against Stage 7.5. 
 Eight pre-edit simulator captures and their matching launches form four comparison sheets. Ten additional sheets cover the camera, Coach, Guide, settings, Looks, manual controls, saving, larger text, compact devices and all ratios in portrait and landscape. The local files stay in ignored `.build/stage8/{before,after,comparisons}`. Rendered checks led to fixes for overlapping expanded thumbnails, the full-frame comparison indicator, adjustment labels and clearance around Guide corners. The [Debug scenes](../README.md#static-images) supply simulated hardware and evidence for specific layouts. Simulated alignment runs on a copy of the session. The camera never receives a synthetic readiness event.
 
 These tests establish layout and deterministic behavior on the fixtures. A new physical Release run is still needed for camera and PhotoKit timing, one-handed use, VoiceOver, tactile feedback, live subject and lens changes, memory, heat and sustained responsiveness. Follow the [Stage 8 field check](../README.md#stage-8-field-check).
+
+## Stage 8.1 — Interface simplification
+
+### Review first
+
+[PhotoReviewView](../Framer/Views/PhotoReviewView.swift) opens on the captured frame with Retake or Close, a menu and any applicable Save action at the top. Looks and Edit stay in place while assessment runs. A recommendation can fill the space between them with a starred thumbnail. Tapping it temporarily previews the recipe. Cancel and Apply take the place of the other editing controls. The menu holds details, the expanded gallery, comparison, recommended preview and reset when applicable. Undo and Redo appear only when available.
+
+The portrait controls below the initial preview use 88 points at default text size. The previous panel with suggestions used 234. In both simulator captures the upright sailboat grew from about 92% to 100% of the screen width, without changing the crop. A wide photo in portrait already used the full width. In landscape the initial controls take a 106-point side column, expanding for the selected tool.
+
+As in the viewfinder, a tap recognizer waits for the hold recognizer to fail. A 250 ms hold shows the full original until release or cancellation. A tap hides or restores the controls without losing the tool, recipe or temporary preview. The separate Compare action stays on the original until Show edit or a recipe change. The photograph also exposes accessibility actions. The existing compact type limits, reduced motion transitions, haptic preference and adjustable rulers still apply.
+
+### Choosing an edit
+
+A trial row of all 14 adjustments showed four full labels and part of Black Point on both phones. Reaching Color or Crop required scrolling. The selected [toolbar](../Framer/Views/AdjustmentRuler.swift) starts with three labeled groups. Choosing a group replaces that row with its four or five controls and one ruler. Each group remembers its last control. This trades an extra tap for some edits against seeing all three groups without a swipe.
+
+| From a new Review | Interaction before adjusting |
+| --- | --- |
+| Try the starred recommendation | Tap Preview |
+| Select an available look | Tap Looks and a thumbnail |
+| Exposure, Warmth or Straighten | Tap Edit then Light, Color or Crop |
+| Other values, including individual crop edges | Choose the group and tap one more icon |
+
+[LooksPanel](../Framer/Views/LooksPanel.swift) keeps Original or As framed beside a horizontal strip, fits whole tiles to the available width and shows strength only for a selected style. All looks still separates measured fixes from creative suggestions. Both surfaces use the same on-device thumbnails, full preview renderer, parameter history and absolute overrides, including explicit zero. Each continuous adjustment remains one undo step. Clearing a recipe leaves the camera frame intact.
+
+### Saving
+
+| State | Action |
+| --- | --- |
+| Unsaved full original, no changes | Save Original immediately, or Retry Original after failure |
+| Unsaved or failed source with a chosen frame or edit | Save Both, Save Framed or Save Edited as applicable, and Save Original |
+| Saved or imported source | Save the framed or edited copy directly when there is one |
+| Original write in progress | Show progress and prevent another submission |
+
+The native confirmation dialog leads with the consequence of choosing the copy alone. A scrollable system sheet shares the same actions in landscape and at accessibility text sizes, where a compact dialog could cut off the warning. Copies are separate SDR JPEGs with selected metadata. Only the original preserves all original data, including any HDR. A temporary preview must be applied before export. A failed original or unsaved edits still require confirmation to discard. Leaving an unedited shot with Retake remains immediate.
+
+### Shooting
+
+The ratio and available flash stay visible. The options menu contains the grid and timer. An active timer returns to the toolbar. Coach gives priority to a single action, strong confirmation or measured observation. A focus tap, camera suggestion or manual EV adjustment suppresses the provisional subject marker. Selection, a deliberate lock and diagnostics have their own indicators. The info button still explains the cue. Guide shows the intent on discovery and in the enlarged reference. Movement uses the measured arrow with a single instruction. Readiness keeps the text, corners, shutter ring and haptic. The scoring, planning, registration, capture quality, concurrency, preview and export algorithms are unchanged.
+
+### Visual verification
+
+The private directory `.build/stage81/comparisons` contains 15 sheets. Sheets 01–10 pair 18 original Stage 8 launches with the same arguments after editing. In sheet 03 the earlier Looks fixture opened the entire gallery. The same argument now opens the filmstrip. Sheet 15 shows the retained gallery. Sheets 11–15 include the contextual tools, comparison, immersive view, large text and the two toolbar designs. See the [Debug simulator arguments](../README.md#static-images). These are local images and synthetic camera states. The complete set is also available locally in `.build/stage81/Stage-8.1-comparisons.pdf`.
+
+### Tests and limits
+
+The Stage 8 baseline passed 185 tests before changes. Xcode 27.3 ran **187 tests with zero failures on each** iPhone 17e and iPhone 18 Pro simulator on iOS 27.2. The [interface tests](../FramerTests/InterfaceTests.swift) now exercise the paths back through immersion, comparison and tools, along with 20 combinations of original state, frame and edits. Signed generic iPhone Debug passed signature verification. Unsigned device Release built for the existing iOS 17 deployment target.
+
+A private XCUITest copy passed 12 journeys on iPhone 17e. They included immediate original save, look selection and strength, exposure with Save Both, crop and save, a style with a manual override and comparison, undo and reset, retake, and Guide through capture. The remaining checks covered temporary previews, reopening and directly saving a copy, framed saving at the largest text size and timer controls. Four targeted checks on iPhone 18 Pro covered the edited-save warning, discarding edits and framed saves in landscape and at the largest text size.
+
+The harness used a separate bundle identifier, synthetic still delivery, a simulated pan with two alignment observations, real review and export code, and in-memory resources in place of Photos authorization and writes. These changes were confined to ignored test copies. Live guidance, shutter timing, real Photos assets, failure recovery under device pressure, VoiceOver and haptics still require the [iPhone field check](../README.md#stage-81-field-check).
