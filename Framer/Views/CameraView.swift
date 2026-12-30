@@ -5,7 +5,9 @@ import UniformTypeIdentifiers
 struct CameraView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openURL) private var openURL
-    @State private var model = CameraViewModel()
+    @StateObject private var model = CameraViewModel()
+    @State private var lastFlash = 0
+    @State private var appeared = false
     @State private var focusPoint: CGPoint?
     @State private var importing = false
     #if DEBUG
@@ -13,7 +15,11 @@ struct CameraView: View {
     @State private var reviewingFile = false
     #endif
     @State private var exposureOpen = false
+    #if DEBUG && targetEnvironment(simulator)
+    @State private var settings = ProcessInfo.processInfo.arguments.contains("-FramerPerformance")
+    #else
     @State private var settings = false
+    #endif
     @State private var picking = false
     @State private var selection: PhotosPickerItem?
     @State private var focusID = 0
@@ -21,17 +27,21 @@ struct CameraView: View {
     var body: some View {
         ZStack {
             Color(white: 0.045).ignoresSafeArea()
-            if let photo = model.photo {
-                PhotoReviewView(photo: photo, busy: model.busy, state: model.originalState,
+            if let editor = model.editor {
+                PhotoReviewView(editor: editor, busy: model.busy, state: model.originalState,
                                 retake: model.retake, save: model.save)
-                    .id(photo.id)
+                    .id(editor.photo.id)
+                    .onAppear {
+                        let id = editor.photo.id
+                        DisplayCheckpoint.next { model.reviewDisplayed(id: id) }
+                    }
             } else if model.file != nil && !model.busy {
                 VStack(spacing: 20) {
                     Text("Preview unavailable")
                     if model.originalState.canSave {
                         Button("Save Original") { model.save(.original) }
                     }
-                    Button(model.originalState.protected ? "Close" : "Discard and retake", action: model.retake)
+                    Button(model.originalState.protected || model.originalState == .saving ? "Close" : "Discard and retake", action: model.retake)
                 }
             } else {
                 cameraBody.disabled(model.importing)
@@ -49,6 +59,26 @@ struct CameraView: View {
                 exposureOpen = false
                 model.shutter()
             }
+        }
+        .onAppear {
+            if !appeared, let launch = CameraPerformance.launch {
+                appeared = true
+                DisplayCheckpoint.next { CameraPerformance.record(.interface, since: launch) }
+            }
+        }
+        .onChange(of: model.viewfinderVisible, initial: true) { _, visible in model.visibilityChanged(visible) }
+        .onChange(of: model.canShoot, initial: true) { _, ready in if ready { model.shutterAvailable() } }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+            model.memoryWarning()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification)) { _ in
+            model.thermalChanged()
+        }
+        .task(id: model.shutterCount) {
+            guard model.shutterCount > 0 else { return }
+            DisplayCheckpoint.next { model.feedbackDisplayed() }
+            do { try await Task.sleep(for: .milliseconds(85)) } catch { return }
+            lastFlash = model.shutterCount
         }
         .sensoryFeedback(.impact(weight: .light), trigger: model.shutterCount) { _, _ in model.preferences.haptics }
         .task { await model.observeHardware() }
@@ -81,7 +111,9 @@ struct CameraView: View {
         }
         #if targetEnvironment(simulator)
         .task {
-            guard !model.testing else { return }
+            // Hosted unit tests provide their own inputs. Avoid running the
+            // simulator demo's separate Vision pass alongside the measurements.
+            guard !model.testing, ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
             let args = ProcessInfo.processInfo.arguments
             if args.contains("-FramerGuide") { model.mode = .guide }
             if args.contains("-FramerDiagnostics") { model.diagnostics = true }
@@ -133,7 +165,8 @@ struct CameraView: View {
                 }
                 guidance.opacity(model.controlsFullscreen ? 0 : 1)
                 if !model.testing && model.preferences.behavior.automatic {
-                    Text(model.preferences.behavior == .quick ? "Quick · Full original only" : "Auto-save original + review")
+                    Text(model.pendingCount > 0 ? "Saving \(model.pendingCount) · Full original only" :
+                         model.preferences.behavior == .quick ? "Quick · Full original only" : "Auto-save original + review")
                         .font(.caption2.weight(.medium)).foregroundStyle(Color.signal)
                         .padding(.bottom, 4)
                 }
@@ -171,7 +204,7 @@ struct CameraView: View {
             if model.controls.canSwitch && !model.testing {
                 Button("Switch camera", systemImage: "arrow.triangle.2.circlepath.camera", action: model.switchCamera)
                     .font(.title3).labelStyle(.iconOnly).frame(width: 44, height: 44)
-                    .disabled(model.status != .running || model.busy || model.zooming || model.countdown != nil || model.settingPending)
+                    .disabled(model.status != .running || model.busy || model.hasPending || model.zooming || model.countdown != nil || model.settingPending)
             }
             Button { model.preferences.grid.toggle() } label: {
                 Image(systemName: "grid").frame(width: 44, height: 44)
@@ -199,7 +232,7 @@ struct CameraView: View {
                 #endif
             } label: { Image(systemName: "ellipsis.circle").frame(width: 44, height: 44) }
             .accessibilityLabel("Viewfinder options")
-            .disabled(model.busy || model.countdown != nil)
+            .disabled(model.busy || model.hasPending || model.countdown != nil)
         }
         .tint(.white)
         .padding(landscape ? .vertical : .horizontal, 6)
@@ -262,6 +295,7 @@ struct CameraView: View {
                 actions: { Button("Try again") { model.update(active: true) } }
             case .running:
                 overlays
+                if lastFlash != model.shutterCount { Color.black.opacity(0.45).allowsHitTesting(false) }
                 if let focusPoint {
                     RoundedRectangle(cornerRadius: 7)
                         .stroke(.yellow, lineWidth: 1.5)
@@ -384,7 +418,7 @@ struct CameraView: View {
             }
             .tint(.white)
             .accessibilityLabel(model.recent == nil ? "Choose photo" : "Edit last saved photo")
-            .disabled(model.busy || model.countdown != nil)
+            .disabled(model.busy || model.hasPending || model.countdown != nil)
             Spacer()
             #if DEBUG
             if model.testing {

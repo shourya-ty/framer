@@ -28,10 +28,10 @@ extension CameraGeometry {
         guard let connection, connection.isVideoRotationAngleSupported(angle),
               !mirrored || connection.isVideoMirroringSupported else { return false }
         if connection.isVideoMirroringSupported {
-            connection.automaticallyAdjustsVideoMirroring = false
-            connection.isVideoMirrored = mirrored
+            if connection.automaticallyAdjustsVideoMirroring { connection.automaticallyAdjustsVideoMirroring = false }
+            if connection.isVideoMirrored != mirrored { connection.isVideoMirrored = mirrored }
         }
-        connection.videoRotationAngle = angle
+        if connection.videoRotationAngle != angle { connection.videoRotationAngle = angle }
         return true
     }
 }

@@ -34,8 +34,8 @@ struct CameraPreferences: Codable, Equatable {
     }
 }
 
-// The current review owns the only unsaved file. A successful add-only
-// transaction is the only transition that can mark a new shot saved.
+// Applies to the visible file only. Automatic writes can outlive Review.
+// A successful add-only transaction is the only transition to saved.
 enum OriginalState: Equatable {
     case unsaved, saving, failed, saved, existing
 

@@ -1,28 +1,28 @@
 import SwiftUI
 
 struct PhotoReviewView: View {
-    let photo: ReviewPhoto
+    var photo: ReviewPhoto { editor.photo }
     let busy: Bool
     let state: OriginalState
     @Environment(\.verticalSizeClass) private var verticalSize
     let retake: () -> Void
     let save: (SaveChoice) -> Void
 
-    @State private var editor: PhotoEditor
+    let editor: PhotoEditor
     @State private var details = false
     @State private var saving = false
+    @State private var discarding = false
     @State private var adjusting = false
     @State private var expanded = false
     @State private var compare = false
     @GestureState private var holding = false
 
-    init(photo: ReviewPhoto, busy: Bool, state: OriginalState, retake: @escaping () -> Void, save: @escaping (SaveChoice) -> Void) {
-        self.photo = photo
+    init(editor: PhotoEditor, busy: Bool, state: OriginalState, retake: @escaping () -> Void, save: @escaping (SaveChoice) -> Void) {
+        self.editor = editor
         self.busy = busy
         self.state = state
         self.retake = retake
         self.save = save
-        _editor = State(initialValue: PhotoEditor(photo: photo))
         #if DEBUG && targetEnvironment(simulator)
         _adjusting = State(initialValue: ProcessInfo.processInfo.arguments.contains("-FramerAdjust"))
         #endif
@@ -72,7 +72,14 @@ struct PhotoReviewView: View {
 
     private var toolbar: some View {
         HStack(spacing: 0) {
-            Button(state.protected ? "Close" : "Retake", action: retake).tint(.white).disabled(busy)
+            Button(state.protected || state == .saving ? "Close" : state == .failed ? "Discard" : "Retake") {
+                if state == .failed { discarding = true } else { retake() }
+            }
+            .tint(.white).disabled(busy)
+            .confirmationDialog("Discard this unsaved photo?", isPresented: $discarding, titleVisibility: .visible) {
+                Button("Discard", role: .destructive, action: retake)
+                Button("Cancel", role: .cancel) {}
+            }
             Spacer()
             Button {
                 details = true
@@ -219,7 +226,7 @@ struct PhotoReviewView: View {
                 Button(adjusting ? "Done" : "Adjust", systemImage: adjusting ? "checkmark" : "slider.horizontal.3") {
                     adjusting.toggle()
                 }
-                .disabled(editor.trying != nil)
+                .disabled(editor.trying != nil || editor.preparing)
                 .frame(minHeight: 44)
                 Button("Compare original", systemImage: "rectangle.split.2x1") { compare.toggle() }
                     .labelStyle(.iconOnly).accessibilityValue(compare ? "Original" : "Edited")
@@ -228,8 +235,8 @@ struct PhotoReviewView: View {
                     .disabled(editor.request.recipe.isOriginal && !photo.framed)
             }
             Spacer()
-            if busy { ProgressView() }
-            if !busy {
+            if busy || state == .saving { ProgressView() }
+            if !busy && state != .saving {
                 let recipe = editor.history.current
                 let canExport = photo.editable && (photo.framed || !recipe.isOriginal) && editor.trying == nil
                 if canExport {
@@ -296,7 +303,7 @@ private struct StyleTile: View {
         .buttonStyle(.plain)
         .accessibilityLabel(recommended ? "\(name), recommended" : name)
         .accessibilityAddTraits(selected ? .isSelected : [])
-        .task(id: work) {
+        .task(id: work, priority: .utility) {
             guard loaded != work else { return }
             let thumb = try? await editor.thumbnails.thumbnail(editor.photo, recipe: recipe)
             guard !Task.isCancelled else { return }

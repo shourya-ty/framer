@@ -25,10 +25,10 @@ actor CameraService {
     // The preview layer must reference the very same non-Sendable session.
     // Bind it once before activation. All subsequent access is actor-serialized
     // and scoped to the lock. No caller can retrieve the session.
-    private let storage = OSAllocatedUnfairLock(uncheckedState: AVCaptureSession())
-    private let photos = AVCapturePhotoOutput()
+    private lazy var storage = OSAllocatedUnfairLock(uncheckedState: AVCaptureSession())
+    private lazy var photos = AVCapturePhotoOutput()
     private var readiness: AVCapturePhotoOutputReadinessCoordinator?
-    private let video = AVCaptureVideoDataOutput()
+    private lazy var video = AVCaptureVideoDataOutput()
     private let frameQueue = DispatchQueue(label: "Framer.frames", qos: .userInitiated)
     private let processor: FrameProcessor
     nonisolated let analysis: AsyncStream<AnalysisResult>
@@ -52,9 +52,33 @@ actor CameraService {
     nonisolated let statuses: AsyncStream<CameraStatus>
     private let status: AsyncStream<CameraStatus>.Continuation
 
-    @MainActor func bindPreview(_ layer: AVCaptureVideoPreviewLayer) {
-        storage.withLockUnchecked { layer.session = $0 }
+    private func prepareSession() -> OSAllocatedUnfairLock<AVCaptureSession> {
+        let session = storage
+        _ = photos
+        _ = video
+        return session
     }
+
+    @MainActor func bindPreview(_ layer: AVCaptureVideoPreviewLayer) async {
+        let session = await prepareSession()
+        session.withLockUnchecked { layer.session = $0 }
+    }
+
+    // Front hardware is optional. Don't probe it before the rear preview.
+    func discoverFront() -> Bool {
+        canSwitch = frontCamera != nil
+        return canSwitch
+    }
+
+    private lazy var rearDevices: [AVCaptureDevice] = {
+        let timing = CameraPerformance.Interval("Rear camera discovery")
+        defer { timing.end(.discovery) }
+        let types: [AVCaptureDevice.DeviceType] = [
+            .builtInTripleCamera, .builtInDualWideCamera, .builtInDualCamera, .builtInWideAngleCamera
+        ]
+        let devices = AVCaptureDevice.DiscoverySession(deviceTypes: types, mediaType: .video, position: .back).devices
+        return types.compactMap { type in devices.first { $0.deviceType == type } }
+    }()
 
     init() {
         let channel = AsyncStream.makeStream(of: AnalysisResult.self, bufferingPolicy: .bufferingNewest(1))
@@ -69,13 +93,15 @@ actor CameraService {
         revision = newRevision
         wantsCamera = active
         if active {
-            guard device != nil || AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) != nil
+            guard device != nil || !rearDevices.isEmpty
             else {
                 status.yield(.failed(CameraError.unsupported.localizedDescription))
                 return
             }
             if AVCaptureDevice.authorizationStatus(for: .video) == .notDetermined {
+                let timing = CameraPerformance.Interval("Camera authorization")
                 _ = await AVCaptureDevice.requestAccess(for: .video)
+                timing.end(.access)
                 guard revision == newRevision else { return }
             }
             storage.withLockUnchecked { start($0) }
@@ -90,7 +116,7 @@ actor CameraService {
                     // Stopping the session still takes precedence if the device was disconnected.
                 }
             }
-            storage.withLock { $0.stopRunning() }
+            storage.withLock { if $0.isRunning || $0.isInterrupted { $0.stopRunning() } }
             observers.forEach { NotificationCenter.default.removeObserver($0) }
             observers.removeAll()
             status.yield(.stopped)
@@ -122,7 +148,12 @@ actor CameraService {
                     changes.yield(())
                 }
             }
-            if !session.isRunning { session.startRunning() }
+            if !session.isRunning {
+                let timing = CameraPerformance.Interval("Start session")
+                session.startRunning()
+                timing.end(.start)
+            }
+            hardware.publish(photos.captureReadiness)
             if session.isInterrupted { status.yield(.interrupted) }
             else if session.isRunning { status.yield(.running) }
             else { status.yield(.failed("Camera couldn’t start.")) }
@@ -132,12 +163,7 @@ actor CameraService {
     }
 
     private func configure(_ session: AVCaptureSession) throws {
-        let types: [AVCaptureDevice.DeviceType] = [
-            .builtInTripleCamera, .builtInDualWideCamera, .builtInDualCamera, .builtInWideAngleCamera
-        ]
-        let rear = AVCaptureDevice.DiscoverySession(deviceTypes: types, mediaType: .video, position: .back)
-        for type in types {
-            guard let camera = rear.devices.first(where: { $0.deviceType == type }) else { continue }
+        for camera in rearDevices where camera.isConnected {
             if camera.isVirtualDevice {
                 guard camera.constituentDevices.contains(where: { $0.deviceType == .builtInWideAngleCamera }),
                       !camera.virtualDeviceSwitchOverVideoZoomFactors.isEmpty else { continue }
@@ -147,13 +173,15 @@ actor CameraService {
                 return
             } catch {
                 // install rolls back an incompatible graph. Try a simpler device.
-                if type == .builtInWideAngleCamera { throw error }
+                if camera.deviceType == .builtInWideAngleCamera { throw error }
             }
         }
         throw CameraError.unsupported
     }
 
     private func install(_ camera: AVCaptureDevice, on session: AVCaptureSession) throws {
+        let timing = CameraPerformance.Interval("Configure session")
+        defer { timing.end(.configure) }
         let input = try AVCaptureDeviceInput(device: camera)
         session.beginConfiguration()
         defer {
@@ -201,7 +229,6 @@ actor CameraService {
         }
         try resetControls(camera)
         device = camera
-        canSwitch = camera.position == .front || frontCamera != nil
         installZoomControl(camera, session: session)
     }
 
@@ -348,27 +375,47 @@ actor CameraService {
         }
     }
 
-    func capture(flash: AVCaptureDevice.FlashMode, geometry: CameraGeometry) async throws -> CapturedFile {
+    func capture(flash: AVCaptureDevice.FlashMode, geometry: CameraGeometry, accepted: Double) async throws -> CapturedFile {
         guard wantsCamera, storage.withLock({ $0.isRunning && !$0.isInterrupted }), shot == nil
         else { throw CameraError.captureFailed }
         guard photos.captureReadiness == .ready else { throw CameraError.captureFailed }
         guard geometry.apply(to: photos.connection(with: .video)) else { throw CameraError.unsupported }
+        let snapshot = CameraPerformance.Interval("Pre-shot controls")
         let before = controls()
+        snapshot.end(.controls)
         let settings = AVCapturePhotoSettings()
-        if photos.supportedFlashModes.contains(flash) { settings.flashMode = flash }
+        if before.flashModes.contains(flash) { settings.flashMode = flash }
         settings.maxPhotoDimensions = photos.maxPhotoDimensions
         settings.photoQualityPrioritization = .quality
         defer { shot = nil }
         let submitted = ProcessInfo.processInfo.systemUptime
-        let data: Data = try await withCheckedThrowingContinuation { completion in
-            let delegate = PhotoCapture(completion)
+        let result: PhotoCapture.Delivery = try await withCheckedThrowingContinuation { completion in
+            let delegate = PhotoCapture(completion, submitted: submitted)
             shot = delegate
             photos.capturePhoto(with: settings, delegate: delegate)
+            CameraPerformance.record(.request, since: accepted, until: submitted)
         }
-        return CapturedFile(data: data, before: before, submittedAt: submitted)
+        CameraPerformance.record(.terminal, since: submitted)
+        return CapturedFile(data: result.data, before: before, submittedAt: submitted, deliveredAt: result.time)
     }
 
     #if DEBUG
+    func pipelineSummary() -> String {
+        guard device != nil else { return "Camera capabilities unavailable" }
+        func state(_ supported: Bool, _ enabled: Bool) -> String {
+            supported ? (enabled ? "on" : "off") : "unsupported"
+        }
+        let size = photos.maxPhotoDimensions
+        return [
+            "Quality priority · maximum \(size.width) × \(size.height)",
+            "Zero shutter lag · " + state(photos.isZeroShutterLagSupported, photos.isZeroShutterLagEnabled),
+            "Responsive capture · " + state(photos.isResponsiveCaptureSupported, photos.isResponsiveCaptureEnabled),
+            "Fast prioritization · " + state(photos.isFastCapturePrioritizationSupported, photos.isFastCapturePrioritizationEnabled),
+            "Deferred delivery · " + state(photos.isAutoDeferredPhotoDeliverySupported, photos.isAutoDeferredPhotoDeliveryEnabled),
+            "Prepared settings · \(photos.preparedPhotoSettingsArray.count)"
+        ].joined(separator: "\n")
+    }
+
     func loadTestImage(_ url: URL?) async throws -> TestImage {
         try await withCheckedThrowingContinuation { completion in
             frameQueue.async {

@@ -17,6 +17,7 @@ enum PhotoRenderer {
     // CIContext manages its own thread-safe render resources. Each graph and
     // its filters are local to a single request.
     private static let context = CIContext(options: [.cacheIntermediates: false])
+    static func clearCaches() { context.clearCaches() }
     static let exportNote =
         "The edit is an SDR JPEG with selected camera details. Save Edited discards the unsaved original. Choose Save Both to keep the original format, HDR and full metadata too."
 

@@ -4,7 +4,7 @@ import PhotosUI
 
 @MainActor
 @Observable
-final class CameraViewModel {
+final class CameraViewModel: ObservableObject {
     let preview: AVCaptureVideoPreviewLayer
     private let camera: CameraService
     private(set) var status: CameraStatus = .stopped {
@@ -30,7 +30,7 @@ final class CameraViewModel {
         }
     }
     var coaching: Bool { mode == .coach }
-    private let evaluator = PhotoEvaluator()
+    @ObservationIgnored private lazy var evaluator = PhotoEvaluator()
     private var evaluationTask: Task<Void, Never>?
     private var evaluationExpiry: Task<Void, Never>?
     private var verdictFilter = VerdictFilter()
@@ -118,7 +118,7 @@ final class CameraViewModel {
     }
 
     func observeReadiness() async {
-        for await ready in camera.hardware.readiness { outputReady = ready }
+        for await ready in camera.hardware.readiness where outputReady != ready { outputReady = ready }
     }
 
     func observeHardware() async {
@@ -154,21 +154,63 @@ final class CameraViewModel {
     private var zoomRevision = 0
     private var exposureRevision = 0
     private(set) var busy = false
-    private(set) var photo: ReviewPhoto?
+    private(set) var editor: PhotoEditor?
+    var photo: ReviewPhoto? { editor?.photo }
     private(set) var recent: RecentPhoto?
     private(set) var originalState = OriginalState.unsaved
     private(set) var file: CapturedFile?
-    private let decoder = ReviewWorker()
+    @ObservationIgnored private lazy var decoder = ReviewWorker()
     private let library: any PhotoWriting
     private(set) var importing = false
     private var importTask: Task<Void, Never>?
     private var importID: UUID?
     private(set) var shutterCount = 0
     private(set) var timing = ""
-    private let startTime = ProcessInfo.processInfo.systemUptime
+    private let binding: Task<Void, Never>
+    private var previewObservation: NSKeyValueObservation?
+    private var previewing = false
+    private var previewPresented = false
+    private var sessionRequested = false
+    private var discoveredFront = false
+    private var reviewStop: Task<Void, Never>?
+    private var thermal = ProcessInfo.processInfo.thermalState
+    private var constrained = false
+    private var pressureTask: Task<Void, Never>?
+    private var captureInFlight = false
+    private var launchPreview = CameraPerformance.launch
+    private var launchReady = CameraPerformance.launch
+    private var foregroundPreview: Double?
+    private var foregroundReady: Double?
+    private var restoreTime: Double?
+    private var acceptedTime: Double?
+    private var quickShot = false
+    private var reviewTime: Double?
+    private var feedbackTime: Double?
+    private var wasInactive = false
+    private var sequence = 0
+    private var recentSequence = 0
+
+    private struct FailedWrite {
+        let file: CapturedFile
+        let text: String
+        let denied: Bool
+    }
+
+    private var pending: [CapturedFile] = []
+    private var recoveries: [FailedWrite] = []
+    private var writing = false
+    var pendingCount: Int { pending.count }
+    var hasPending: Bool { !pending.isEmpty || !recoveries.isEmpty }
+    var hasCapacity: Bool {
+        recoveries.isEmpty && pending.count < (constrained || thermal == .serious || thermal == .critical ? 1 : 2)
+    }
+
+    var viewfinderVisible: Bool {
+        active && previewing && status == .running && frameMatches && !testing && file == nil
+    }
     var canShoot: Bool {
-        active && !busy && !importing && file == nil && photo == nil && !testing && !zooming &&
-            status == .running && message == nil && !explaining && frameMatches && (outputReady || countdown != nil)
+        viewfinderVisible && !busy && !importing && !zooming && hasCapacity &&
+            message == nil && !explaining && (outputReady || countdown != nil)
     }
     private var frameMatches: Bool {
         viewport.height > 0 && abs(viewport.width - geometry.ratio * viewport.height) < 2
@@ -195,20 +237,34 @@ final class CameraViewModel {
         self.defaults = defaults
         let values = CameraPreferences.read(from: defaults)
         preferences = values
-        camera = CameraService()
-        preview = AVCaptureVideoPreviewLayer()
-        camera.bindPreview(preview)
-        preview.videoGravity = .resizeAspectFill
+        let initialization = CameraPerformance.Interval("Initialize camera")
+        let service = CameraService()
+        let layer = AVCaptureVideoPreviewLayer()
+        layer.videoGravity = .resizeAspectFill
+        camera = service
+        preview = layer
+        binding = Task {
+            await service.bindPreview(layer)
+            initialization.end(.initialize)
+        }
         mode = values.startingMode
+        let initialThermal = thermal
+        service.settings.withLock { $0.thermal = initialThermal }
+        previewObservation = layer.observe(\.isPreviewing, options: [.initial, .new]) { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.previewing = self.preview.isPreviewing
+            }
+        }
     }
 
     func observe() async {
         for await state in camera.statuses {
-            guard active, photo == nil, !testing else { continue }
+            guard active, sessionRequested, !testing else { continue }
             if state == .running {
                 let startRevision = revision
                 let capabilities = await camera.controls()
-                guard startRevision == revision, active, photo == nil, !testing else { continue }
+                guard startRevision == revision, active, sessionRequested, !testing else { continue }
                 controls = capabilities
                 if let undoChange, !undoChange.matches(controls) { self.undoChange = nil }
                 if !controls.flashModes.contains(flash) { flash = .off }
@@ -216,7 +272,7 @@ final class CameraViewModel {
                     status = .failed("Camera orientation unavailable.")
                     continue
                 }
-                if timing.isEmpty { timing = elapsed("Start", since: startTime) }
+                previewing = preview.isPreviewing
             }
             status = state
         }
@@ -248,16 +304,149 @@ final class CameraViewModel {
     }
 
     func update(active: Bool) {
+        if self.active && !active {
+            wasInactive = true
+            previewPresented = false
+        } else if active && !self.active && wasInactive {
+            if file == nil && !testing {
+                foregroundPreview = CameraPerformance.now
+                foregroundReady = foregroundPreview
+            }
+            wasInactive = false
+        }
         self.active = active
+        reviewStop?.cancel()
+        reviewStop = nil
+        let start = active && file == nil && !testing && !launchingSample
+        if start && sessionRequested && status == .running {
+            configurePreview()
+            refreshAnalysis()
+            return
+        }
+        if !start && !sessionRequested {
+            if testing { refreshAnalysis() }
+            return
+        }
+        sessionRequested = start
         revision += 1
         let current = revision
-        let start = active && photo == nil && file == nil && !testing && !launchingSample
         status = .stopped
-        Task { await camera.setActive(start, revision: current) }
+        let stop = !active ? CameraPerformance.now : nil
+        Task {
+            await binding.value
+            guard current == revision else { return }
+            await camera.setActive(start, revision: current)
+            if let stop, current == revision { CameraPerformance.record(.stop, since: stop) }
+        }
+    }
+
+    private func enterReview() {
+        previewPresented = false
+        refreshAnalysis()
+        guard active, sessionRequested, status == .running, !constrained, thermal == .nominal else {
+            update(active: active)
+            return
+        }
+        // Give an immediate retake a warm session. Never keep the camera
+        // running through an extended edit, background or pressure event.
+        reviewStop?.cancel()
+        reviewStop = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(3)) } catch { return }
+            guard let self, file != nil else { return }
+            update(active: active)
+        }
+    }
+
+    func visibilityChanged(_ visible: Bool) {
+        guard visible else {
+            previewPresented = false
+            if camera.settings.withLock({ $0.enabled }) { refreshAnalysis() }
+            return
+        }
+        DisplayCheckpoint.next { [weak self] in
+            guard let self, self.viewfinderVisible else { return }
+            if let launchPreview {
+                CameraPerformance.record(.viewfinder, since: launchPreview)
+                if timing.isEmpty { timing = elapsed("Start", since: launchPreview) }
+                self.launchPreview = nil
+            }
+            if let foregroundPreview {
+                CameraPerformance.record(.resume, since: foregroundPreview)
+                self.foregroundPreview = nil
+            }
+            previewPresented = true
+            refreshAnalysis()
+            if !discoveredFront {
+                discoveredFront = true
+                Task {
+                    let available = await camera.discoverFront()
+                    if controls.canSwitch != available { controls.canSwitch = available }
+                }
+            }
+        }
+    }
+
+    func shutterAvailable() {
+        guard canShoot, countdown == nil else { return }
+        if let launchReady { CameraPerformance.record(.usable, since: launchReady); self.launchReady = nil }
+        if let foregroundReady { CameraPerformance.record(.resumeReady, since: foregroundReady); self.foregroundReady = nil }
+        if let acceptedTime {
+            CameraPerformance.record(quickShot ? .quickNext : .next, since: acceptedTime)
+            self.acceptedTime = nil
+        }
+        if let restoreTime { CameraPerformance.record(.restore, since: restoreTime); self.restoreTime = nil }
+    }
+
+    func feedbackDisplayed() {
+        if let feedbackTime { CameraPerformance.record(.feedback, since: feedbackTime); self.feedbackTime = nil }
+    }
+
+    func reviewDisplayed(id: UUID) {
+        guard photo?.id == id, let reviewTime else { return }
+        if let delivered = file?.deliveredAt { CameraPerformance.record(.visible, since: delivered) }
+        CameraPerformance.record(.review, since: reviewTime)
+        self.reviewTime = nil
+    }
+
+    var analysisEligible: Bool {
+        mode.analyzes && previewPresented && viewfinderVisible && !captureInFlight &&
+            !zooming && thermal != .critical
+    }
+
+    func thermalChanged() {
+        thermal = ProcessInfo.processInfo.thermalState
+        let value = thermal
+        camera.settings.withLock { $0.thermal = value }
+        if thermal != .nominal && file != nil { update(active: active) }
+        if thermal == .critical || thermal == .serious { purgeCaches() }
+        refreshAnalysis()
+    }
+
+    func memoryWarning() {
+        constrained = true
+        if file != nil { update(active: active) }
+        purgeCaches()
+        pressureTask?.cancel()
+        pressureTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(10)) } catch { return }
+            self?.constrained = false
+            self?.updateLoad()
+        }
+        updateLoad()
+    }
+
+    private func updateLoad() {
+        let saving = constrained || !pending.isEmpty
+        camera.settings.withLock { $0.saving = saving }
+    }
+
+    private func purgeCaches() {
+        camera.settings.withLock { $0.cacheRevision += 1 }
+        if let editor { Task(priority: .utility) { await editor.releaseCaches() } }
     }
 
     private func refreshAnalysis() {
-        let enabled = mode.analyzes && status == .running && !testing && !zooming && frameMatches && !settingPending
+        let enabled = analysisEligible && !settingPending
         let size = viewport
         let frame = geometry
         camera.settings.withLock { $0.invalidate(viewport: size, enabled: enabled, geometry: frame) }
@@ -431,18 +620,20 @@ final class CameraViewModel {
         let mode = mode, target = testing ? nil : target, zoom = controls.zoom, limit = budget.crops
         let optics = testing ? GuideOptics.preview : GuideOptics(
             zoom: zoom, bounds: controls.scale.bounds, presets: controls.scale.presets)
-        evaluationTask = Task { [self] in
+        evaluationTask = Task(priority: testing ? .userInitiated : .utility) { [self] in
+            let interval = CameraPerformance.Interval("Live assessment")
             let result = await evaluator.evaluate(image: image, subjects: subjects, source: source,
                                                   mode: mode, budget: limit, target: target, zoom: zoom, optics: optics)
+            interval.end(.assessment)
             guard !Task.isCancelled else { return }
-            let latest = !testing && result?.evidence != nil ? await camera.controls() : nil
+            let latest = !testing && preferences.captureSuggestions && result?.evidence != nil ? await camera.controls() : nil
             guard !Task.isCancelled else { return }
             checking = false
             evaluationTask = nil
             guard camera.settings.withLock({ $0.generation == generation }) else { return }
             let duration = ProcessInfo.processInfo.systemUptime - started
             if target == nil { budget.completed(in: duration) }
-            let delay = target == nil ? budget.interval : 0.35
+            let delay = target == nil ? max(budget.interval, thermal == .serious || constrained ? 2 : 0) : 0.35
             camera.settings.withLock { $0.nextAssessment = started + delay }
             guard testing || duration < (target == nil ? 2.5 : 0.65) else {
                 resetAssessment()
@@ -487,6 +678,8 @@ final class CameraViewModel {
     }
 
     #if DEBUG
+    func pipelineSummary() async -> String { await camera.pipelineSummary() }
+
     func loadReview(_ url: URL?) {
         guard !busy else { return }
         busy = true
@@ -497,7 +690,7 @@ final class CameraViewModel {
                 let sample = try await ReviewWorker().sample(url)
                 originalState = .unsaved
                 file = CapturedFile(data: sample.original, before: nil)
-                photo = sample
+                editor = PhotoEditor(photo: sample)
             } catch { message = error.localizedDescription }
             #if targetEnvironment(simulator)
             launchingSample = false
@@ -598,7 +791,7 @@ final class CameraViewModel {
         resetAssessment()
         guide.recheckSettings()
         let size = viewport
-        let allow = enabled && mode.analyzes && status == .running && !testing && !zooming && frameMatches
+        let allow = enabled && analysisEligible
         let frame = geometry
         return camera.settings.withLock {
             $0.invalidate(viewport: size, enabled: allow, geometry: frame)
@@ -715,7 +908,7 @@ final class CameraViewModel {
     }
 
     func switchCamera() {
-        guard active, status == .running, !busy, !importing, !zooming, controls.canSwitch, countdown == nil, !settingPending else { return }
+        guard active, status == .running, !busy, !hasPending, !importing, !zooming, controls.canSwitch, countdown == nil, !settingPending else { return }
         busy = true
         status = .stopped
         guide = GuideSession()
@@ -740,90 +933,151 @@ final class CameraViewModel {
 
     private func capture() {
         guard canShoot else { return }
+        let start = CameraPerformance.now
         let intent = PhotoIntent(guided: target != nil, idea: target?.item.idea)
         let frame = geometry, behavior = preferences.behavior, flash = flash
-        let start = ProcessInfo.processInfo.systemUptime
         busy = true
+        captureInFlight = true
+        acceptedTime = start
+        quickShot = behavior == .quick
+        feedbackTime = start
         shutterCount += 1
-        Task {
+        // Stop scheduling samples immediately. Neither cancellation nor
+        // camera submission waits for a Vision request to return.
+        camera.settings.withLock { $0.invalidate(viewport: $0.viewport, enabled: false) }
+        evaluationTask?.cancel()
+        Task(priority: .userInitiated) {
             do {
-                var captured = try await camera.capture(flash: flash, geometry: frame)
+                var captured = try await camera.capture(flash: flash, geometry: frame, accepted: start)
                 captured.intent = intent
                 captured.geometry = frame
+                captureInFlight = false
                 await receive(captured, behavior: behavior, start: start)
             } catch {
+                captureInFlight = false
+                acceptedTime = nil
                 busy = false
                 message = error.localizedDescription
+                refreshAnalysis()
+                await presentFailureIfPossible()
             }
         }
     }
 
+    // One accepted hardware request reserves the second slot before it
+    // produces bytes. The queue includes the current write until completion.
     func receive(_ captured: CapturedFile, behavior: CaptureBehavior, start: Double) async {
-        guard file == nil else { return }
+        sequence += 1
+        var shot = captured
+        shot.sequence = sequence
         busy = true
-        defer { busy = false }
-        let request = captured.submittedAt.map { String(format: "Request %.0f ms · ", ($0 - start) * 1000) } ?? ""
+        let request = shot.submittedAt.map { String(format: "Request %.0f ms · ", ($0 - start) * 1000) } ?? ""
         timing = request + elapsed("Shot", since: start)
         guide = GuideSession()
         dismissedSettings = false
-        originalState = .unsaved
-        file = captured
-        if behavior.opensReview { update(active: active) }
-        else { refreshAnalysis() }
-
-        // Keep one owner until both operations finish, even if Photos
-        // commits before ImageIO has produced the review preview.
         if behavior.automatic {
-            guard originalState.begin() else { return }
-            async let writing = write(captured, choice: .original, automatic: behavior)
-            if behavior.opensReview { await showReview(captured, start: start) }
-            await writing
-        } else {
-            await showReview(captured, start: start)
+            pending.append(shot)
+            updateLoad()
         }
+        if behavior.opensReview {
+            file = shot
+            originalState = behavior.automatic ? .saving : .unsaved
+            reviewTime = start
+            enterReview()
+            // The first decode and writing the original are independent.
+            async let saving: Void = drainWrites()
+            await showReview(shot, start: start)
+            busy = false
+            await saving
+        } else {
+            busy = false
+            refreshAnalysis()
+            await drainWrites()
+        }
+        await presentFailureIfPossible()
     }
 
     private func showReview(_ captured: CapturedFile, start: Double) async {
         do {
-            photo = try await decoder.decode(captured)
+            let decoded = try await decoder.decode(captured)
+            guard file?.sequence == captured.sequence else { return }
+            editor = PhotoEditor(photo: decoded)
             timing += " · " + elapsed("Review", since: start)
         } catch {
-            // Retain the bytes even if ImageIO cannot make a preview.
-            message = "Preview unavailable. You can still keep the full original."
+            if message == nil { message = "Preview unavailable. You can still keep the full original." }
         }
+    }
+
+    private func persist(_ shot: CapturedFile, choice: SaveChoice) async throws {
+        let interval = CameraPerformance.Interval("Save photo")
+        defer { interval.end(.save) }
+        let result = try await library.save(shot, choice: choice)
+        // Retrying an older automatic original must not rewind the thumbnail.
+        if shot.sequence >= recentSequence || choice.recipe != nil {
+            recent = result
+            recentSequence = max(recentSequence, shot.sequence)
+        }
+        timing += " · " + elapsed("Save", since: interval.start)
+    }
+
+    private func drainWrites() async {
+        guard !writing else { return }
+        writing = true
+        defer { writing = false }
+        while let shot = pending.first {
+            do {
+                try await persist(shot, choice: .original)
+                if file?.sequence == shot.sequence { originalState.complete(success: true) }
+                else if file == nil && recoveries.isEmpty { showHint("Original saved") }
+            } catch {
+                let denied: Bool
+                if case CameraError.libraryDenied = error { denied = true } else { denied = false }
+                if file?.sequence == shot.sequence {
+                    originalState.complete(success: false)
+                    needsLibrarySettings = denied
+                    message = "Couldn’t save. " + error.localizedDescription
+                } else {
+                    cancelTimer()
+                    recoveries.append(FailedWrite(file: shot, text: error.localizedDescription, denied: denied))
+                    if file != nil { message = "An earlier original couldn’t be saved. Close this review to retry it." }
+                    else if pending.count > 1 || captureInFlight { showHint("Save failed · Retry after this shot") }
+                }
+            }
+            pending.removeFirst()
+            updateLoad()
+        }
+    }
+
+    private func presentFailureIfPossible() async {
+        guard !busy, !captureInFlight, file == nil, pending.isEmpty, !recoveries.isEmpty else { return }
+        busy = true
+        let failed = recoveries.removeFirst()
+        file = failed.file
+        originalState = .failed
+        enterReview()
+        await showReview(failed.file, start: CameraPerformance.now)
+        busy = false
+        needsLibrarySettings = failed.denied
+        let more = recoveries.isEmpty ? "" : " Another unsaved photo will follow."
+        message = "Couldn’t save. " + failed.text + more
     }
 
     func save(_ choice: SaveChoice) {
-        guard let file, !busy, originalState != .saving else { return }
+        guard let file, !busy, originalState != .saving, pending.isEmpty else { return }
         if choice.includesOriginal && !originalState.begin() { return }
         busy = true
         Task {
-            defer { busy = false }
-            await write(file, choice: choice, automatic: nil)
-        }
-    }
-
-    private func write(_ file: CapturedFile, choice: SaveChoice, automatic: CaptureBehavior?) async {
-        let start = ProcessInfo.processInfo.systemUptime
-        do {
-            recent = try await library.save(file, choice: choice)
-            if choice.includesOriginal { originalState.complete(success: true) }
-            timing += " · " + elapsed("Save", since: start)
-            if automatic == .quick {
-                self.file = nil
-                showHint("Original saved")
-                if active && status != .running { update(active: true) }
-            } else if automatic == nil {
+            do {
+                try await persist(file, choice: choice)
+                if choice.includesOriginal { originalState.complete(success: true) }
+                busy = false
                 closeReview()
+            } catch {
+                busy = false
+                if choice.includesOriginal { originalState.complete(success: false) }
+                if case CameraError.libraryDenied = error { needsLibrarySettings = true }
+                message = "Couldn’t save. " + error.localizedDescription
             }
-        } catch {
-            if choice.includesOriginal { originalState.complete(success: false) }
-            if case CameraError.libraryDenied = error { needsLibrarySettings = true }
-            if automatic == .quick {
-                update(active: active)
-                await showReview(file, start: start)
-            }
-            message = "Couldn’t save. " + error.localizedDescription
         }
     }
 
@@ -834,11 +1088,17 @@ final class CameraViewModel {
 
     private func closeReview() {
         guide = GuideSession()
-        photo = nil
+        editor = nil
         file = nil
+        reviewTime = nil
         originalState = .unsaved
         dismissedSettings = false
-        update(active: active)
+        if !recoveries.isEmpty {
+            Task { await presentFailureIfPossible() }
+        } else {
+            restoreTime = CameraPerformance.now
+            update(active: active)
+        }
     }
 
     func openRecent() {
@@ -854,7 +1114,7 @@ final class CameraViewModel {
     }
 
     func loadExisting(_ load: @escaping @Sendable () async throws -> CapturedFile) {
-        guard !busy, photo == nil, file == nil else { return }
+        guard !busy, !hasPending, file == nil else { return }
         cancelTimer()
         cancelImport()
         let id = UUID()
@@ -876,7 +1136,7 @@ final class CameraViewModel {
                 timing = "Existing photo"
                 originalState = .existing
                 file = incoming
-                photo = decoded
+                editor = PhotoEditor(photo: decoded)
                 update(active: active)
             } catch {
                 guard importID == id, !Task.isCancelled, !(error is CancellationError) else { return }

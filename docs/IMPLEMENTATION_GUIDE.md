@@ -2,7 +2,7 @@
 
 Follow one tap through the capture path, then follow one frame through the coaching path. They share a camera but have different latency, quality and ownership requirements. The [README](../README.md) covers setup, commands and the device checklist.
 
-The sections below follow the development history. Start with [Stage 7](#stage-7--everyday-camera) for current camera behavior, [Stage 6.5](#stage-65--creative-intelligence-and-editing-refinement) for creative review and the matched evaluation, [Stage 6](#stage-6--intelligent-photo-review-and-editing) for review and export, [Stage 5](#stage-5--intelligent-capture) for camera settings or [Stage 4](#stage-4--guided-photography) for framing and the model experiment. Earlier sections describe the behavior of each historical build.
+The sections below follow the development history. Start with [Stage 7.5](#stage-75--camera-performance-and-responsiveness) for the current camera lifecycle and timings, [Stage 7](#stage-7--everyday-camera) for orientation and workflows, [Stage 6.5](#stage-65--creative-intelligence-and-editing-refinement) for creative review and the matched evaluation, [Stage 6](#stage-6--intelligent-photo-review-and-editing) for review and export, [Stage 5](#stage-5--intelligent-capture) for camera settings or [Stage 4](#stage-4--guided-photography) for framing and the model experiment. Earlier sections describe the behavior of each historical build.
 
 ## Stage 1 — Capture
 
@@ -666,3 +666,81 @@ Diagnostics report startup to session availability, request to submission, shot 
 Xcode 27.3 passed all 159 tests on the iPhone 18 Pro and iPhone 17e simulators running iOS 27.2. The 23 new tests cover orientation, mirrored pixels, visible subjects and motion, focus scaling, Guide geometry, invalidation, framing and export, settings, imports and capture workflows with an injected writer. Simulator fixtures exercised portrait and both landscape directions, Guide, Coach, Review and adjustments. The signed iPhone Debug build passed codesign verification and the unsigned iPhone Release build succeeded. Original-aspect and portrait Guide replays each matched all 44 earlier decisions, cue sequences and endpoints.
 
 No live device trial was performed. The simulators cannot establish actual EXIF delivery, native focus conversion, button routing, front sensor alignment, flash, Photos authorization and failure behavior, iCloud transfer reliability, older OS behavior or sustained performance. Use the [Stage 7 physical checklist](../README.md#stage-7-field-check) before treating those as verified.
+
+## Stage 7.5 — Camera performance and responsiveness
+
+### What was on the critical path
+
+The clean Stage 7 control at `27a00a0` passed 159 tests. Its SwiftUI state initializer built the session and outputs on the main actor. Startup probed a rear wide camera separately from rear discovery, then looked up front hardware during rear installation. Sampling could begin when the session ran, before the layer showed a usable frame. These are candidates for startup cost. Only an iPhone trace can identify the dominant one.
+
+Two waits are measurable without camera hardware. Quick Capture held the global busy flag and original through authorization, the entire Photos transaction and thumbnail creation. Review waited for an upright 2048-pixel decode even for an immediate retake. Every review requested a session stop, so an immediate retake could queue behind a blocking stop/start. The session graph was already reused. Stage 7 already ran creative assessment off the main actor after the initial decode.
+
+### Startup, shooting and returning
+
+[CameraView](../Framer/Views/CameraView.swift) creates one model per screen with deferred SwiftUI initialization. [CameraService](../Framer/Camera/CameraService.swift) prepares the session and outputs on its serial executor. The main actor attaches the preview once before activation. Revision checks reject old requests across authorization or rapid lifecycle changes. Rear discovery is cached, camera permission is requested only when undetermined, and optional front discovery follows the first preview refresh. Initial readiness is sampled as well as observed. A turn only changes connection properties when needed.
+
+The shutter requires a running, [previewing layer](https://developer.apple.com/documentation/avfoundation/avcapturevideopreviewlayer/ispreviewing), valid frame, output readiness and a free slot. The timer, hardware buttons and touchscreen share this gate. A shot freezes flash, geometry, intent and save behavior. Its counter drives an immediate darkening for about 85 ms and the existing optional light haptic. The generation changes and optional evaluation is cancelled without awaiting Vision. The camera actor verifies readiness, applies the frozen transform, reads current controls and submits one request. [PhotoCapture](../Framer/Camera/PhotoCapture.swift) measures the processed callback and file representation separately. It waits for the terminal callback to catch late errors. Failure leaves the shutter recoverable.
+
+Review suspends analysis immediately. At nominal temperature the running session can stay warm for three seconds for a quick retake. Longer reviews stop it. Inactivity, elevated temperature or a memory warning shortens this grace period. Backgrounding still clears temporary controls. Imports use the stopped-session path.
+
+### Native capability decisions
+
+The Debug Performance screen reports support and enabled state on the installed camera, along with maximum dimensions and prepared settings count. The decisions follow the installed iOS 27.3 SDK headers and Apple's [responsive camera guidance](https://developer.apple.com/videos/play/wwdc2023/10105/). A simulator cannot establish a hardware speed or quality tradeoff.
+
+| Capability | Decision |
+| --- | --- |
+| Quality | Keep the photo preset, maximum supported dimensions and `.quality` on the output and each shot. Actual delivered dimensions depend on the camera. No lower-quality preference was introduced. |
+| Zero shutter lag | Preserve AVFoundation's automatic behavior where supported. Read back the actual state after configuration. This concerns the instant sampled, distinct from the time until encoded bytes arrive. |
+| Responsive capture | No opt-in. It enables overlapping hardware captures at additional memory cost. This implementation overlaps a Photos write with one hardware capture. |
+| Fast capture prioritization | Leave off. It can lower quality during rapid shooting. |
+| Deferred photo delivery | Leave off. Proxy delivery would require a different save and editing contract. Review, retry and add-only saving need the final encoded file. The existing constraints on delivered resolutions still apply. |
+| [Prepared settings](https://developer.apple.com/documentation/avfoundation/avcapturephotooutput/setpreparedphotosettingsarray(_:completionhandler:)) | No speculative buffer reservation. Framer uses ordinary processed stills. Compare first and subsequent request timings and memory on real hardware before allocating resources in advance. |
+
+### Ownership, recovery and progressive review
+
+[CameraViewModel](../Framer/ViewModels/CameraViewModel.swift) gives each delivered capture a sequence number. Automatic writes run through a single FIFO on the main actor with actual work isolated in PhotoLibraryWriter. The head stays in the queue through the transaction and thumbnail. New hardware requests count against two slots including the current capture. A warning lowers admission to one slot for ten seconds. Serious or critical thermal state also limits admission to one. Existing files always finish or enter recovery. The limit counts photos. Encoded byte sizes vary.
+
+- Quick releases the capture gate after delivery and skips the editor. Save and Review decodes alongside writing and allows Close while the original saves. Settings, switching cameras and opening another source wait for the queue to settle.
+- A transaction changes the visible original's state only when its sequence matches. The state blocks duplicate originals and Save Both. Closing a saving review leaves the write owned by the queue. A detached failure stops admission and reopens the correct file after any active capture, outstanding writes and visible review. Failures wait in order. An older original retry cannot replace a newer thumbnail. Permission is requested only when undecided. Thumbnail failure after commit cannot trigger a second creation request. There is no disk spool or background delivery guarantee.
+- Large captures use a 768-pixel initial ImageIO decode when the file's long side exceeds 1024 pixels. Smaller files need only one decode. Both the first image and the asynchronous 2048-pixel editing source use the original file's EXIF transform and centered frame. Frame eligibility comes from file dimensions so thumbnail rounding cannot change export choices. A shot keeps its editor and ID across the replacement. A failed upgrade retains the smaller image. A failed initial decode still permits saving the original.
+- [PhotoEditor](../Framer/ViewModels/PhotoEditor.swift) runs the upgrade before recommendations to preserve the input used to evaluate creative styles. Manual adjustments wait for source preparation. Retake and original saving are independent. The 1440-pixel interactive source, 640-pixel assessment and 168-pixel thumbnail source remain separate. Requests check cancellation and identity. Only explicit exports render from the full file. A second decode costs additional work on longer reviews.
+
+### Live work and memory
+
+[FrameProcessor](../Framer/Camera/FrameSampler.swift) starts sampling after a visible preview refresh. Photo skips sampling. The dedicated serial frame queue retains user-initiated priority. A trial at utility priority produced a thread-priority warning in the simulator Vision test. Slower live assessment and optional style work use utility priority. The frame queue reuses face, objectness and horizon requests, updates the ROI, checks generation between requests and ignores failed results. Each image handler is local. Camera buffers stay inside the callback. Motion uses the visible luma plane. Only a due assessment gets an owned, upright snapshot capped at 640 pixels. The preview stays native.
+
+The sample interval is at least 250 ms and increases with the smoothed frame cost, up to 500 ms. Fair thermal state uses at most 3 Hz. Saving, recent memory pressure and serious heat limit sampling to 2 Hz. Critical heat pauses it. The slower evaluator starts on demand, retains the measured cost and crop budget and spaces unpinned work by at least two seconds during serious heat or memory pressure. The pinned matcher, geometry, confirmation and thresholds are unchanged. A warning requests live cache release on the next frame and releases cached editor sources. A native request already executing can finish after cancellation.
+
+### Instrumentation and measurement boundaries
+
+[CameraPerformance](../Framer/Camera/CameraPerformance.swift) uses monotonic uptime and OSSignposter under the Framer subsystem, Points of Interest category. It emits named intervals and timing events with labels and milliseconds only. **… → Camera settings → Performance** in Debug shows the newest three timings per metric, median and nearest-rank p95 over the most recent 60. No images, shot IDs, file data or timing history persist in the app. The simulator flag `-FramerPerformance` opens this screen.
+
+- Launch starts at FramerApp initialization. Use Instruments App Launch to include work before Swift app entry. Camera initialization includes preparation and binding. Discovery, permission prompt, configuration and blocking start have separate clocks. A display link after SwiftUI presentation estimates first UI, preview, shutter feedback and review visibility. Preview also requires layer activity. These are presentation proxies. External video is needed to check scan-out.
+- Acceptance begins when the timer fires or the shutter action is accepted. Request time includes pre-shot controls. Delivery ends at the processed photo callback. File creation and total time to completed bytes are separate. Callback-to-review and acceptance-to-review end at the first review display tick. File creation, decoding, source upgrade, review recommendations, the nested creative pass, individual tiles and full export have their own timings.
+- Photos transaction time excludes authorization, rendering and thumbnail work. Total save time includes them. Automatic writes can overlap a subsequent shot. Quick-to-next ends when the shutter enables again. Other modes include user dwell in review. Leave-review-to-shutter isolates restoration. Deactivation measures through stop. Foreground measures to visible preview and to enabled shutter separately. Permission sheets, interruptions and failures can skew samples. Time series can overlap and should not be added together.
+
+### Matched local measurements
+
+All times below are milliseconds. A slash separates median and p95. The simulator ran Debug on iPhone 18 Pro, iOS 27.2, Xcode 27.3. The Mac ran unoptimized offline binaries on the same ordered private inputs.
+
+| Environment and measurement | Stage 7 | Stage 7.5 |
+| --- | ---: | ---: |
+| Simulator app entry to first UI refresh, 10 launches | 151.3 / 173.6 | 152.6 / 160.5 |
+| Simulator delivered Quick file to release of app busy state, 20 trials | 153.8 / 154.2 | 2.1 / 2.2 |
+| Simulator delivered JPEG to first review model, 20 trials | 65.3 / 76.9 | 19.0 / 23.6 |
+| Mac large-input ImageIO decode and metadata, 40 samples per size | 72.0 / 80.8 | 60.7 / 67.0 |
+| Mac original-aspect Vision, 44 inputs, median | 12.15 | 10.75 |
+| Mac original-aspect planning, 44 inputs, median | 18.05 | 17.55 |
+| Mac review assessment, three 52-input run medians | 67.5, 63.05, 63.55 | 64.2, 63.75, 63.75 |
+| Mac full edit command peak RSS, MiB | 391.5, 608.4, 604.9 | 605.8, 606.7, 604.8 |
+| iPhone launch, preview, shutter, callback, saving, recovery and heat | Unmeasured | Unmeasured |
+
+Two isolated simulator builds used the same one-shot display link on root appearance. Launch order was control, current, current, control, with six process launches per block and the first of each block excluded. These launches use the generated scene and warm system caches. The UI medians are effectively unchanged. The capture harness generated a 4032 × 3024 JPEG with EXIF 6, injected a 150 ms suspended writer and polled busy and file state about every millisecond. It awaited the write before starting the separate review trial and excluded one warm-up. This isolates software gating and initial decode. It excludes AVFoundation, real Photos latency, display and the higher-resolution upgrade.
+
+The Mac decode probe alternated 2048 and 768 caps four times per input from in-memory bytes. Ten of 52 files reached the larger cap. Across all 52 files the medians were 3.45 and 3.41 ms. The full editing commands include exports and comparison sheets. Their peaks varied substantially. There is no established editing speedup or memory saving. All 52 primary decisions and ordered choices matched. Original-aspect and centered portrait Guide each matched all 44 prior decisions, directions and endpoints, including 19 and 17 simulated ready outcomes respectively. Still replays cannot test tracking cadence in motion.
+
+### Verification and outstanding work
+
+The 159 existing tests and 13 [performance regression tests](../FramerTests/CameraPerformanceTests.swift) passed on iPhone 18 Pro and iPhone 17e simulators. The new cases cover delayed and failed writes, retries, ordering, 20-shot backpressure, pressure handling, all eight EXIF transforms, progressive replacement, cancellation, mode changes, request reuse, sampling and timing history. Signed device Debug passed signature verification and unsigned device Release built successfully. Debug simulator fixtures exercised the timing screen, Guide and Review.
+
+Use the [physical benchmark](../README.md#stage-75-iphone-benchmark) and [Stage 7 checks](../README.md#stage-7-field-check) for real launch, low light, camera readiness, display timing, memory, heat, privacy indicator, sustained captures, PhotoKit and image quality. No physical-device target has been demonstrated.

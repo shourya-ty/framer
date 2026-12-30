@@ -25,10 +25,14 @@ Open **… → Camera settings**. Choose a starting mode, capture behavior and f
 | After capture | What happens |
 | --- | --- |
 | **Review** | Inspect the shot before saving. Retake discards it. Save Original keeps the entire camera file. |
-| **Quick Capture** | Automatically saves **only the full original**, including content outside a square or wide frame. The preview stays live. The shutter becomes available after the write and camera readiness checks. Tap the last shot to export the frame separately. |
-| **Save and Review** | Opens Review while saving the full original. Wait for **Original saved**. Close keeps it, and Export creates a separate copy. There is no second original save. |
+| **Quick Capture** | Automatically saves **only the full original**, including content outside a square or wide frame. The preview stays live. Once the camera delivers the file and is ready again, you can shoot while the previous write finishes. Tap the last shot to export the frame separately. |
+| **Save and Review** | Opens Review while saving the full original. **Close** lets the write finish while you return to shooting. After **Original saved**, **Export** creates a separate copy. |
 
-A failed automatic save keeps the shot in Review. Grant add-only access in Settings or free storage and retry the original save. The previous thumbnail stays until a write succeeds. Keep Framer open until recovery finishes. An unsaved shot exists in memory and can be lost if the process exits.
+The viewfinder briefly darkens when a shot is accepted. Haptic feedback follows the existing preference. Framer allows up to two outstanding automatic shots, fewer under memory or thermal pressure. While a write is pending, look for the saving count. The shutter waits when the queue is full. The thumbnail, camera switch and settings menu return when saving finishes.
+
+A failed automatic save opens or stays in Review, even if you already closed that shot. Finish the current review first if necessary. Grant add-only access in Settings or free storage and tap **Retry Original**. Resolve each failed photo individually. The previous thumbnail stays until a write succeeds. **Keep Framer open until saving or recovery finishes.** Pending files live in memory and can be lost if the process exits.
+
+Review starts with a smaller upright decode of the captured file on large photos. Detail improves as the editing image becomes available. You can retake or save the original during preparation. For a quick retake the camera can remain active for up to three seconds in Review. Live analysis pauses immediately. Leaving the app stops the camera.
 
 ### Open an existing picture
 
@@ -67,7 +71,7 @@ In **Review**, tap the information button for the camera reading just before the
 | Grid and diagnostics | The optional thirds grid hides while a guide is pinned. Under **…**, enable **Diagnostics** for roll, technique evidence, crop decisions and timing. **Compare raw boxes** shows orange Vision rectangles beside stabilized corners. |
 | Revisit a photo | The thumbnail opens this session’s last saved image for editing. Retaken photos are discarded. No library browsing permission is needed. |
 
-The app uses only native Apple frameworks. It keeps live buffers on the serial frame queue and never saves or uploads them. It holds one recent encoded photo and a small thumbnail in memory. No credentials, dependencies, custom models or backend are required.
+The app uses only native Apple frameworks. It keeps live buffers on the serial frame queue and never saves or uploads them. It keeps one recent encoded photo and a small thumbnail alongside any current review and bounded pending saves. No credentials, dependencies, custom models or backend are required.
 
 ## Review and edit
 
@@ -156,11 +160,25 @@ xcodebuild -project Framer.xcodeproj -scheme Framer -configuration Release \
   -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build
 ```
 
-Stage 7 retained the 136-test baseline and added 23 tests. See the [Stage 7 implementation and measurements](docs/IMPLEMENTATION_GUIDE.md#stage-7--everyday-camera) for the simulator, build and matched Mac results. Live camera and Photos behavior still requires field checks.
+Stage 7.5 adds 13 tests to the 159-test Stage 7 suite. See [Stage 7.5 measurements and limitations](docs/IMPLEMENTATION_GUIDE.md#stage-75--camera-performance-and-responsiveness) for matched simulator and Mac results.
 
 ## Manual iPhone checklist
 
 Record the device model, OS, lighting, active lens and any differences between the preview and full saved photo. Use subjects you have permission to photograph.
+
+### Stage 7.5 iPhone benchmark
+
+Use one phone, the same iOS version, signing and build configuration, lens, frame, flash setting, subject distance and lighting for both versions. Use Stage 7 at `27a00a0` as the control. Record free storage, power mode, temperature and battery state. Separate permission prompts and test with the timer off. Let the phone cool between runs.
+
+In Debug, open **… → Camera settings → Performance** after each series. Record the latest samples, median, p95, sample count and active hardware capabilities. Clear timings between scenarios. History resets at process exit. Use a signed Release build without the debugger for conclusions. In Instruments use App Launch for total process startup, Points of Interest for Framer intervals, Time Profiler and Animation Hitches for responsiveness, and Allocations and Energy Log for sustained work. Compare both builds with the same external recording method for visible events. Film the screen and tapping finger at high frame rate using a second device and a non-sensitive test chart. Count frames and divide by the recording rate. Framer's display markers estimate the next refresh.
+
+- [ ] **Cold and warm launch.** Set each starting mode in turn. Terminate the app and launch from the Home Screen ten times per mode. Record tap to first UI, moving preview and enabled shutter. Try shooting immediately. Record each launch separately. Repeat after ten background/foreground cycles without terminating. Confirm the camera indicator clears in background and a single preview returns.
+- [ ] **Photo, Coach and Guide.** For each mode take 20 daylight shots in Review. Include Guide search, following a pin and readiness. Record acceptance to feedback, request, photo delivery, original bytes and initial visible review. Note the first usable frame, alignment, tracking gaps and missed taps. Repeat in low light with flash off and Auto separately. Compare skin, shadows, text, edges, exposure, dimensions and EXIF against the control.
+- [ ] **Retake and save.** Alternate immediate retakes with 5-second reviews and time return to an enabled shutter. Save Original during preparation. Switch styles rapidly, undo, export a full-size copy and Save Both. Repeat with Save and Review, closing before and after confirmation. Check for stale images, changed framing, mirroring or duplicate assets.
+- [ ] **Quick Capture.** Take 20 numbered shots as soon as the shutter enables. Record every acceptance, time to next shutter, queue saturation, actual save duration and Photos asset count. Turn between shots and check each file's orientation and order. Repeat during low light, denial, interrupted writes and retry. Verify any pending originals remain recoverable while the process lives.
+- [ ] **Sustained load.** Repeat for five minutes per mode, including front/rear switches and large exports. Inspect CPU, memory peaks and settled footprint, dropped frames, camera indicator, thermal state and shutdown. Compare Photo with Coach and Guide for preview stutter.
+
+The iPhone goals are under 1.5 s to a usable cold viewfinder, 50 ms to visible shutter feedback, 500 ms to a daylight captured preview and 500 ms to the next Quick shot where hardware permits. Check smoothness separately. No physical-device target has been verified.
 
 ### Stage 7 field check
 

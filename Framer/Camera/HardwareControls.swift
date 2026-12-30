@@ -42,6 +42,10 @@ final class HardwareControls: NSObject, Sendable {
 extension HardwareControls: AVCapturePhotoOutputReadinessCoordinatorDelegate {
     func readinessCoordinator(_ coordinator: AVCapturePhotoOutputReadinessCoordinator,
                               captureReadinessDidChange captureReadiness: AVCapturePhotoOutput.CaptureReadiness) {
+        publish(captureReadiness)
+    }
+
+    func publish(_ captureReadiness: AVCapturePhotoOutput.CaptureReadiness) {
         ready.yield(captureReadiness == .ready)
     }
 }

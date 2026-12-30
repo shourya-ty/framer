@@ -11,15 +11,34 @@ struct FrameSampler {
         interval = 1 / framesPerSecond
     }
 
-    mutating func accepts(_ time: Double) -> Bool {
+    mutating func accepts(_ time: Double, minimumInterval: Double = 0) -> Bool {
         guard time.isFinite else { return false }
-        if let lastTime, time >= lastTime, time - lastTime < interval { return false }
+        if let lastTime, time >= lastTime, time - lastTime < max(interval, minimumInterval) { return false }
         lastTime = time
         return true
     }
 }
 
+struct FrameBudget {
+    private(set) var cost = 0.0
+
+    mutating func completed(in seconds: Double) {
+        cost = cost == 0 ? seconds : 0.75 * cost + 0.25 * seconds
+    }
+
+    func minimumInterval(thermal: ProcessInfo.ThermalState, saving: Bool) -> Double {
+        // Aim for at most a third of the frame queue. Stay inside the
+        // tracker's normal 750 ms gap. Critical pressure pauses sampling.
+        if thermal == .critical { return .infinity }
+        let floor = thermal == .serious || saving ? 0.5 : thermal == .fair ? 1.0 / 3 : 0
+        return max(floor, min(0.5, cost * 3))
+    }
+}
+
 struct AnalysisSettings: Sendable, Equatable {
+    var thermal = ProcessInfo.ThermalState.nominal
+    var saving = false
+    var cacheRevision = 0
     var viewport = CGSize.zero
     var geometry = CameraGeometry()
     var enabled = false
@@ -53,7 +72,10 @@ struct AnalysisResult: Sendable {
 final class FrameProcessor: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     private let settings: OSAllocatedUnfairLock<AnalysisSettings>
     private let results: AsyncStream<AnalysisResult>.Continuation
-    private lazy var renderer = CIContext(options: [.cacheIntermediates: false])
+    private var renderer: CIContext?
+    private var vision: VisionAnalyzer?
+    private var cacheRevision = 0
+    private var budget = FrameBudget()
     private var lastSnapshot = -Double.infinity
     private var sampler: FrameSampler
     private var generation = -1
@@ -69,8 +91,21 @@ final class FrameProcessor: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
                        from connection: AVCaptureConnection) {
         let config = settings.withLock { $0 }
-        guard config.enabled, sampler.accepts(CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds),
+        if cacheRevision != config.cacheRevision {
+            renderer?.clearCaches()
+            renderer = nil
+            vision = nil
+            cacheRevision = config.cacheRevision
+        }
+        guard config.enabled, config.thermal != .critical,
+              sampler.accepts(CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds,
+                              minimumInterval: budget.minimumInterval(thermal: config.thermal, saving: config.saving)),
               let pixels = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        let timing = CameraPerformance.Interval("Sampled live frame")
+        defer {
+            budget.completed(in: CameraPerformance.now - timing.start)
+            timing.end(.frame)
+        }
         autoreleasepool {
             let sensor = CGSize(width: CVPixelBufferGetWidth(pixels), height: CVPixelBufferGetHeight(pixels))
             let upright = config.geometry.upright(sensor)
@@ -81,7 +116,11 @@ final class FrameProcessor: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
             let sensorCrop = config.geometry.degrees % 180 == 0 ? visible :
                 CGRect(x: visible.minY, y: visible.minX, width: visible.height, height: visible.width)
             let signature = SceneSignature(pixels, crop: sensorCrop)
-            let scene = try? VisionAnalyzer().analyze(pixels, viewport: config.viewport, geometry: config.geometry)
+            if vision == nil { vision = VisionAnalyzer() }
+            let scene = try? vision?.analyze(pixels, viewport: config.viewport, geometry: config.geometry) {
+                self.settings.withLock { $0.generation == config.generation }
+            }
+            guard settings.withLock({ $0.generation == config.generation }) else { return }
             let now = ProcessInfo.processInfo.systemUptime
             if config.generation != generation {
                 completions.removeAll()
@@ -89,7 +128,7 @@ final class FrameProcessor: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
                 generation = config.generation
             }
             if scene != nil { completions.append(now) }
-            completions = Array(completions.suffix(9))
+            if completions.count > 9 { completions.removeFirst() }
             let duration = now - (completions.first ?? now)
             let rate = duration > 0 && completions.count > 1 ? Double(completions.count - 1) / duration : nil
             var snapshot: CGImage?
@@ -103,7 +142,8 @@ final class FrameProcessor: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
                 let scaled = upright.cropped(to: crop).transformed(by: CGAffineTransform(
                     translationX: -crop.minX, y: -crop.minY)).transformed(by: CGAffineTransform(scaleX: factor, y: factor))
                 let output = CGRect(x: 0, y: 0, width: (crop.width * factor).rounded(), height: (crop.height * factor).rounded())
-                snapshot = renderer.createCGImage(scaled, from: output, format: .RGBA8,
+                if renderer == nil { renderer = CIContext(options: [.cacheIntermediates: false]) }
+                snapshot = renderer?.createCGImage(scaled, from: output, format: .RGBA8,
                                                   colorSpace: CGColorSpaceCreateDeviceRGB(), deferred: false)
             }
             results.yield(AnalysisResult(generation: generation, observation: scene, frequency: rate,
@@ -131,6 +171,7 @@ struct SceneSignature: Sendable {
         let stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0)
         let rect = crop.pixels(in: CGSize(width: width, height: height))
         var cells: [Double] = []
+        cells.reserveCapacity(64)
         for row in 0..<8 {
             let y = min(height - 1, Int(rect.minY + CGFloat(2 * row + 1) * rect.height / 16))
             for col in 0..<8 {

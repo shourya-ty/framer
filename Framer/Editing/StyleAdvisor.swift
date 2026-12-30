@@ -210,6 +210,10 @@ enum StyleAdvisor {
         let correction = try EditAdvisor.evaluate(base, intent: intent, model: model) { grid in
             grids.append(grid)
         }
+        #if os(iOS)
+        let timing = CameraPerformance.Interval("Creative styles")
+        defer { timing.end(.styles) }
+        #endif
         let a = correction.original
         let candidates = candidates(a, intent: intent).map { plan in
             if plan.idea.goal == .mono, let seed = correction.tonalAlternative {

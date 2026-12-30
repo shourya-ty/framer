@@ -16,17 +16,42 @@ actor ReviewWorker {
                   PhotoRenderer.supports(source), CGImageSourceGetStatus(source) == .statusComplete
             else { throw EditError.unsupported }
         }
-        let result = try file.review()
+        let timing = CameraPerformance.Interval("Decode initial preview")
+        defer { timing.end(imported ? nil : .initial) }
+        let result = try autoreleasepool { try file.review(initial: !imported) }
         try Task.checkCancellation()
         return result
     }
 
+    func upgrade(_ photo: ReviewPhoto) throws -> ReviewPhoto {
+        try Task.checkCancellation()
+        let timing = CameraPerformance.Interval("Decode editing source")
+        defer { timing.end(.upgrade) }
+        return try autoreleasepool {
+            try ReviewPhoto(data: photo.original, before: photo.before, intent: photo.intent,
+                            geometry: photo.geometry, id: photo.id)
+        }
+    }
+
+    func releaseCaches() {
+        if base != nil || small != nil { PhotoRenderer.clearCaches() }
+        id = nil
+        base = nil
+        thumbnailID = nil
+        small = nil
+    }
+
     func analyze(_ photo: ReviewPhoto) throws -> EditReport {
-        try StyleAdvisor.evaluate(photo.preview, intent: photo.intent)
+        try Task.checkCancellation()
+        let timing = CameraPerformance.Interval("Review recommendations")
+        defer { timing.end(.advice) }
+        return try autoreleasepool { try StyleAdvisor.evaluate(photo.preview, intent: photo.intent) }
     }
 
     func thumbnail(_ photo: ReviewPhoto, recipe: EditRecipe) throws -> CGImage {
         try Task.checkCancellation()
+        let timing = CameraPerformance.Interval("Render style thumbnail")
+        defer { timing.end(.tile) }
         if thumbnailID != photo.id {
             small = try PhotoRenderer.resized(photo.preview, limit: 168)
             thumbnailID = photo.id
@@ -69,7 +94,9 @@ final class PhotoEditor {
         let recipe: EditRecipe
     }
 
-    let photo: ReviewPhoto
+    private(set) var photo: ReviewPhoto
+    private(set) var preparing: Bool
+    private static let sourceDecoder = ReviewWorker()
     private static let assessor = ReviewWorker()
     private let renderer = ReviewWorker()
     private(set) var report: EditReport?
@@ -82,7 +109,31 @@ final class PhotoEditor {
     var trying: EditSuggestion?
     let thumbnails = ReviewWorker()
 
-    init(photo: ReviewPhoto) { self.photo = photo }
+    init(photo: ReviewPhoto) {
+        self.photo = photo
+        preparing = photo.needsUpgrade
+    }
+
+    func releaseCaches() async {
+        await renderer.releaseCaches()
+        await thumbnails.releaseCaches()
+    }
+
+    func prepare() async {
+        guard preparing, !Task.isCancelled else { return }
+        let next = try? await Self.sourceDecoder.upgrade(photo)
+        guard !Task.isCancelled else { return }
+        // Both representations come from the same encoded file. Retain
+        // the authentic smaller preview if the larger decode failed.
+        if let next { replacePreview(next) }
+        preparing = false
+    }
+
+    func replacePreview(_ next: ReviewPhoto) {
+        guard !Task.isCancelled, preparing, next.id == photo.id, !next.needsUpgrade,
+              photo.geometry == next.geometry, photo.framed == next.framed else { return }
+        photo = next
+    }
 
     var request: Request { Request(id: photo.id, recipe: trying?.recipe ?? history.current) }
     var ready: Bool { request.recipe.isOriginal || completed == request }
@@ -103,7 +154,8 @@ final class PhotoEditor {
     }
 
     func analyze() async {
-        guard photo.editable, report == nil, !analysisFailed else { return }
+        await prepare()
+        guard !Task.isCancelled, photo.editable, report == nil, !analysisFailed else { return }
         do {
             let result = try await Self.assessor.analyze(photo)
             try Task.checkCancellation()

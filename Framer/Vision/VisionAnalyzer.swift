@@ -1,11 +1,17 @@
 import Vision
 
-struct VisionAnalyzer {
+// Queue-confined. Reuse the detector requests, but create a new image
+// handler for each input. Never consume results from a failed request.
+final class VisionAnalyzer {
+    private let faces = VNDetectFaceRectanglesRequest()
+    private let saliency = VNGenerateObjectnessBasedSaliencyImageRequest()
+    private let horizon = VNDetectHorizonRequest()
+
     func analyze(_ pixels: CVPixelBuffer, viewport: CGSize,
-                 geometry: CameraGeometry = CameraGeometry()) throws -> SceneObservation {
+                 geometry: CameraGeometry = CameraGeometry(), isCurrent: () -> Bool = { true }) throws -> SceneObservation {
         let upright = geometry.upright(CGSize(width: CVPixelBufferGetWidth(pixels), height: CVPixelBufferGetHeight(pixels)))
         let handler = VNImageRequestHandler(cvPixelBuffer: pixels, orientation: geometry.exif)
-        return try perform(handler, upright: upright, viewport: viewport)
+        return try perform(handler, upright: upright, viewport: viewport, isCurrent: isCurrent)
     }
 
     func analyze(_ image: CGImage) throws -> SceneObservation {
@@ -13,13 +19,9 @@ struct VisionAnalyzer {
         return try perform(VNImageRequestHandler(cgImage: image, orientation: .up), upright: size, viewport: size)
     }
 
-    private func perform(_ handler: VNImageRequestHandler, upright: CGSize, viewport: CGSize) throws -> SceneObservation {
-        let faces = VNDetectFaceRectanglesRequest()
-        let saliency = VNGenerateObjectnessBasedSaliencyImageRequest()
-        let horizon = VNDetectHorizonRequest()
-        if let converter = CoordinateConverter(upright: upright, viewport: viewport) {
-            horizon.regionOfInterest = converter.visible
-        }
+    private func perform(_ handler: VNImageRequestHandler, upright: CGSize, viewport: CGSize,
+                         isCurrent: () -> Bool = { true }) throws -> SceneObservation {
+        horizon.regionOfInterest = CoordinateConverter(upright: upright, viewport: viewport)?.visible ?? .frame
         let start = ProcessInfo.processInfo.systemUptime
         var failures: [String] = []
         // A device can support only some requests. Preserve useful partial results.
@@ -44,19 +46,22 @@ struct VisionAnalyzer {
                 lastError = error
             }
         }
+        guard isCurrent() else { throw CancellationError() }
         run(saliency, "objectness")
+        guard isCurrent() else { throw CancellationError() }
         run(faces, "faces")
+        guard isCurrent() else { throw CancellationError() }
         run(horizon, "horizon")
         if failures.count == 3, let lastError { throw lastError }
-        let boxes = (saliency.results ?? []).flatMap { $0.salientObjects ?? [] }
+        let boxes = (failures.contains("objectness") ? [] : saliency.results ?? []).flatMap { $0.salientObjects ?? [] }
         let elapsed = ProcessInfo.processInfo.systemUptime - start
-        let people = (faces.results ?? []).map {
+        let people = (failures.contains("faces") ? [] : faces.results ?? []).map {
             SubjectObservation(kind: .face, confidence: Double($0.confidence), visionBox: $0.boundingBox)
         }
         let regions = boxes.map {
             SubjectObservation(kind: .salient, confidence: Double($0.confidence), visionBox: $0.boundingBox)
         }
-        let tilt = horizon.results?.first.flatMap { Horizon(radians: $0.angle, confidence: Double($0.confidence)) }
+        let tilt = failures.contains("horizon") ? nil : horizon.results?.first.flatMap { Horizon(radians: $0.angle, confidence: Double($0.confidence)) }
         return SceneObservation(imageSize: upright, subjects: people + regions, horizon: tilt,
                                 latencyMS: elapsed * 1000, failures: failures)
     }
