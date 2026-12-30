@@ -52,6 +52,25 @@ final class CameraPerformanceTests: XCTestCase {
         throw CameraError.captureFailed
     }
 
+    func testSaveFeedbackWaitsForTheActualWriteIncludingRetry() async throws {
+        let library = ControlledLibrary()
+        let model = CameraViewModel(library: library)
+        let original = try shot()
+        let active = Task { await model.receive(original, behavior: .quick, start: 0) }
+        try await waitUntil { model.pendingCount == 1 }
+        XCTAssertEqual(model.completedSaves, 0)
+        try await library.resolve(false)
+        await active.value
+        XCTAssertEqual(model.completedSaves, 0)
+        XCTAssertTrue(model.saveNotice.isEmpty)
+        model.save(.both(EditRecipe()))
+        XCTAssertEqual(model.completedSaves, 0)
+        try await library.resolve(true)
+        try await waitUntil { !model.busy }
+        XCTAssertEqual(model.completedSaves, 1)
+        XCTAssertEqual(model.saveNotice, "Both photos saved")
+    }
+
     func testQuickAllowsNextShotWhileWritingAndBoundsBacklog() async throws {
         let library = ControlledLibrary()
         let model = CameraViewModel(library: library)

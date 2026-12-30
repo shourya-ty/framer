@@ -1,375 +1,278 @@
 import SwiftUI
 
+struct SavePresentation {
+    let state: OriginalState
+    let framed: Bool
+    let edited: Bool
+
+    var hasCopy: Bool { framed || edited }
+    var discardWarning: String? {
+        if state == .failed { return "Discard this unsaved photo?" }
+        guard edited else { return nil }
+        return state == .unsaved ? "Discard this photo and its edits?" : "Discard your edits?"
+    }
+    var copyTitle: String { edited ? "Save Edited" : "Save Framed" }
+    var action: String? {
+        if state == .saving { return nil }
+        if hasCopy { return state.protected ? "Export…" : "Save…" }
+        if !state.canSave { return nil }
+        return state == .failed ? "Retry Original" : "Save Original"
+    }
+    var disclosure: String {
+        let copy = "A separate SDR JPEG with selected camera details."
+        return state.protected ? copy + " Your source stays unchanged." :
+            copy + " Choosing \(copyTitle) alone discards the unsaved original when Review closes."
+    }
+}
+
+private enum ReviewSheet: Int, Identifiable {
+    case details, gallery, save
+    var id: Int { rawValue }
+}
+
 struct PhotoReviewView: View {
-    var photo: ReviewPhoto { editor.photo }
+    let editor: PhotoEditor
+    let haptics: Bool
     let busy: Bool
     let state: OriginalState
-    @Environment(\.verticalSizeClass) private var verticalSize
     let retake: () -> Void
     let save: (SaveChoice) -> Void
 
-    let editor: PhotoEditor
-    @State private var details = false
-    @State private var saving = false
+    @Environment(\.verticalSizeClass) private var verticalSize
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    @State private var sheet: ReviewSheet?
+    @State private var workspace = EditingWorkspace()
+    @State private var presented = false
     @State private var discarding = false
-    @State private var adjusting = false
-    @State private var expanded = false
-    @State private var compare = false
     @GestureState private var holding = false
 
-    init(editor: PhotoEditor, busy: Bool, state: OriginalState, retake: @escaping () -> Void, save: @escaping (SaveChoice) -> Void) {
-        self.editor = editor
-        self.busy = busy
-        self.state = state
-        self.retake = retake
-        self.save = save
-        #if DEBUG && targetEnvironment(simulator)
-        _adjusting = State(initialValue: ProcessInfo.processInfo.arguments.contains("-FramerAdjust"))
-        #endif
+    private var photo: ReviewPhoto { editor.photo }
+    private var wide: Bool { verticalSize == .compact }
+    private var options: [EditSuggestion] { editor.report?.options ?? [] }
+    private var hasDifference: Bool { photo.framed || !editor.request.recipe.isOriginal }
+    private var comparing: Bool { (holding || workspace.compare) && hasDifference }
+    private var choices: SavePresentation {
+        SavePresentation(state: state, framed: photo.framed && photo.editable, edited: !editor.history.current.isOriginal)
     }
 
-    private var suggestions: [EditSuggestion] { editor.report?.options ?? [] }
-    private var comparing: Bool { (holding || compare) && (photo.framed || !editor.request.recipe.isOriginal) }
-
     var body: some View {
-        let wide = verticalSize == .compact
-        let layout = wide ? AnyLayout(HStackLayout(spacing: 6)) : AnyLayout(VStackLayout(spacing: 8))
-        VStack(spacing: 4) {
+        VStack(spacing: 0) {
             toolbar
-            layout {
-                photograph
-                VStack(spacing: 6) {
-                    if photo.framed || state != .unsaved {
-                        HStack {
-                            if photo.framed, let frame = photo.geometry {
-                                Text("\(frame.aspect.rawValue) frame").foregroundStyle(Color.signal)
-                            }
-                            switch state {
-                            case .saved: Text("Original saved")
-                            case .existing: Text("Editing a copy")
-                            case .saving: Text("Saving original…")
-                            case .failed: Text("Original unsaved")
-                            case .unsaved: Text("Hold for full original")
-                            }
-                        }.font(.caption).foregroundStyle(.secondary)
-                    }
-                    if adjusting { AdjustmentPanel(editor: editor) }
-                    else { advice }
-                    actions
+                .opacity(reduced || presented ? 1 : 0.7)
+                .onAppear { withAnimation(Studio.motion(reduced)) { presented = true } }
+            if wide {
+                HStack(spacing: 0) {
+                    photograph
+                    workbench.frame(width: 332)
                 }
-                .frame(maxWidth: wide ? 385 : .infinity)
-                .fixedSize(horizontal: false, vertical: true)
+            } else {
+                photograph
+                workbench
             }
         }
-        .padding(.vertical, 6)
+        .background(.black)
+        .disabled(busy)
         .task(priority: .utility) { await editor.analyze() }
         .task(id: editor.request) { await editor.render(editor.request) }
-        .onChange(of: editor.request) { compare = false }
-        .sheet(isPresented: $details) {
-            ReviewDetails(photo: photo, suggestions: suggestions, protected: state.protected, previewMS: editor.previewMS)
+        .onChange(of: editor.request) { workspace.compare = false }
+        .sheet(item: $sheet) { panel in
+            switch panel {
+            case .details:
+                ReviewDetails(photo: photo, suggestions: options, protected: state.protected, previewMS: editor.previewMS)
+            case .gallery:
+                LooksBrowser(editor: editor) { sheet = nil }
+            case .save:
+                SaveOptions(choices: choices, ready: editor.ready, recipe: editor.history.current) { choice in
+                    sheet = nil
+                    save(choice)
+                }
+            }
         }
+        #if DEBUG && targetEnvironment(simulator)
+        .onAppear {
+            if ProcessInfo.processInfo.arguments.contains("-FramerAdjust") { workspace.open(.adjust) }
+            switch StudioFixture.name {
+            case "light": workspace.select(.light)
+            case "color": workspace.select(.color)
+            case "crop": workspace.select(.crop)
+            case "save", "compare":
+                editor.history.adjust(.contrast, to: 12)
+                if StudioFixture.name == "save" { sheet = .save }
+            default: break
+            }
+        }
+        .onChange(of: editor.completed) {
+            if StudioFixture.name == "compare" { workspace.compare = true }
+        }
+        .onChange(of: editor.report != nil) {
+            if StudioFixture.name == "looks" { sheet = .gallery }
+            if StudioFixture.name == "strength", let look = options.first { editor.choose(look) }
+            if StudioFixture.name == "preview", let look = editor.report?.recommendation { editor.preview(look) }
+        }
+        #endif
     }
 
     private var toolbar: some View {
         HStack(spacing: 0) {
-            Button(state.protected || state == .saving ? "Close" : state == .failed ? "Discard" : "Retake") {
-                if state == .failed { discarding = true } else { retake() }
+            Button {
+                if choices.discardWarning != nil { discarding = true } else { retake() }
+            } label: {
+                Text(state.protected ? "Done" : state == .saving ? "Close" : state == .failed ? "Discard" : "Retake")
+                    .font(Studio.cue).frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
             }
-            .tint(.white).disabled(busy)
-            .confirmationDialog("Discard this unsaved photo?", isPresented: $discarding, titleVisibility: .visible) {
+            .disabled(busy)
+            .confirmationDialog(choices.discardWarning ?? "Discard changes?", isPresented: $discarding, titleVisibility: .visible) {
                 Button("Discard", role: .destructive, action: retake)
                 Button("Cancel", role: .cancel) {}
             }
-            Spacer()
-            Button {
-                details = true
-            } label: {
-                Label("Review", systemImage: "info.circle").font(.subheadline.weight(.medium))
-                    .frame(minHeight: 44)
-            }
-            .labelStyle(.titleAndIcon)
-            .accessibilityLabel("Capture and edit details")
-            Spacer()
-            Button("Undo", systemImage: "arrow.uturn.backward") { editor.history.undo() }
+            Spacer(minLength: 4)
+            Button { editor.history.undo() } label: { ToolIcon(name: "arrow.uturn.backward") }
                 .disabled(!editor.history.canUndo || editor.trying != nil)
-                .frame(width: 44, height: 44)
-            Button("Redo", systemImage: "arrow.uturn.forward") { editor.history.redo() }
+                .accessibilityLabel("Undo")
+            Button { editor.history.redo() } label: { ToolIcon(name: "arrow.uturn.forward") }
                 .disabled(!editor.history.canRedo || editor.trying != nil)
-                .frame(width: 44, height: 44)
+                .accessibilityLabel("Redo")
+            Button { sheet = .details } label: { ToolIcon(name: "info.circle") }
+                .accessibilityLabel("Photo and edit details")
+            Spacer(minLength: 4)
+            if busy || state == .saving {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text("Saving").font(Studio.caption)
+                }
+            } else if let action = choices.action {
+                Button(action) {
+                    if choices.hasCopy { sheet = .save } else { save(.original) }
+                }
+                .buttonStyle(StudioAction()).disabled(editor.trying != nil || comparing)
+                .accessibilityHint(choices.hasCopy ? "Choose which files to save" : "Save the full original to Photos")
+            }
         }
-        .labelStyle(.iconOnly)
-        .padding(.horizontal, 18)
+        .lineLimit(1).minimumScaleFactor(0.7)
+        .buttonStyle(.plain)
+        .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+        .padding(.horizontal, 12)
+        .frame(height: wide ? 46 : 52)
     }
 
     private var photograph: some View {
         Image(decorative: comparing ? photo.fullPreview : editor.current, scale: 1)
-            .resizable().scaledToFit().frame(maxWidth: .infinity, maxHeight: .infinity)
+            .resizable().scaledToFit()
+            .overlay {
+                if workspace.section == .crop && !comparing {
+                    ThirdsGrid().allowsHitTesting(false).accessibilityHidden(true)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .contentShape(Rectangle())
-            .gesture(DragGesture(minimumDistance: 0).updating($holding) { _, state, _ in state = true })
-            .accessibilityLabel(
-                comparing || editor.request.recipe.isOriginal ? "Original photograph" : "Edited preview"
-            )
+            .gesture(DragGesture(minimumDistance: 0).updating($holding) { _, value, _ in value = true })
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(comparing ? "Full original photograph" : choices.edited || editor.trying != nil
+                ? "Edited preview" : photo.framed ? "As framed" : "Original photograph")
+            .accessibilityValue(photographStatus ?? "")
+            .accessibilityHint(hasDifference ? "Hold or use Compare to see the full original" : "")
             .overlay(alignment: .top) {
-                if comparing || editor.trying != nil || !editor.ready {
-                    Text(
-                        comparing
-                            ? "Original"
-                            : editor.failure == editor.request
-                                ? "Preview failed · Showing original" : !editor.ready ? "Rendering…" : "Preview"
-                    )
-                    .font(.caption.bold()).padding(.horizontal, 12).padding(.vertical, 6)
-                    .background(.black.opacity(0.74), in: Capsule()).padding(.top, 10)
-                    .allowsHitTesting(false)
+                if let status = photographStatus {
+                    Text(status).font(Studio.caption).padding(.horizontal, 10).padding(.vertical, 6)
+                        .background(Studio.overPhoto, in: RoundedRectangle(cornerRadius: 7))
+                        .padding(10).allowsHitTesting(false)
                 }
             }
     }
 
-    @ViewBuilder private var advice: some View {
-        if !photo.editable {
-            Text(EditError.unsupported.localizedDescription).font(.footnote)
-        } else if editor.analysisFailed {
-            Text("Suggestions unavailable. You can still adjust this photo.").font(.footnote)
-        } else if let report = editor.report {
-            strip(report)
-        } else {
-            HStack {
-                ProgressView().controlSize(.small)
-                Text("Checking light and framing…").font(.footnote).foregroundStyle(.secondary)
+    private var photographStatus: String? {
+        if comparing { return "Original · Full frame" }
+        if editor.failure == editor.request { return "Preview failed · Showing original" }
+        if editor.trying != nil { return "Preview" }
+        if state == .failed { return "Original unsaved" }
+        if state == .saved { return "Original saved" }
+        if state == .existing { return "Editing a copy" }
+        if photo.framed, let frame = photo.geometry { return frame.aspect.rawValue + " frame" }
+        return nil
+    }
+
+    private var workbench: some View {
+        VStack(spacing: 0) {
+            Group {
+                if !photo.editable {
+                    Text(EditError.unsupported.localizedDescription).font(.footnote).padding()
+                } else if workspace.isManual {
+                    AdjustmentPanel(editor: editor, workspace: $workspace, haptics: haptics)
+                } else {
+                    LooksPanel(editor: editor, haptics: haptics, comparing: comparing) { sheet = .gallery }
+                }
             }
+            .frame(maxWidth: .infinity)
+            .frame(height: !workspace.isManual && (editor.report?.options.isEmpty == true || editor.analysisFailed) ? 76 : 184)
+            .animation(Studio.motion(reduced), value: workspace.section)
+            HStack(spacing: 0) {
+                ForEach(ReviewSection.allCases, id: \.self) { section in
+                    Button { workspace.open(section) } label: {
+                        SectionTitle(title: section.rawValue, selected: workspace.section == section)
+                    }
+                    .accessibilityAddTraits(workspace.section == section ? .isSelected : [])
+                    .disabled(!photo.editable || editor.preparing || editor.trying != nil)
+                }
+                Button { workspace.compare.toggle() } label: {
+                    SectionTitle(title: comparing ? "Back" : "Compare", selected: comparing)
+                }
+                .accessibilityLabel(comparing ? "Return to current edit" : "Compare with full original")
+                .accessibilityValue(comparing ? "Showing original" : "Showing current edit")
+                .accessibilityHint("Tap to switch. You can also hold the photo.")
+                .accessibilityAddTraits(comparing ? .isSelected : [])
+                .disabled(!hasDifference)
+            }
+            .buttonStyle(.plain)
+            .padding(.horizontal, Studio.gutter)
+            .padding(.bottom, 6)
+            .sensoryFeedback(.selection, trigger: workspace.section) { _, _ in haptics }
         }
-    }
-
-    private func strip(_ report: EditReport) -> some View {
-        let current = editor.history.current
-        let pick = report.recommendation
-        let limit = pick == nil ? 2 : 3
-        return VStack(spacing: 6) {
-            if editor.trying != nil {
-                HStack {
-                    Button("Cancel") { editor.trying = nil }
-                    Spacer()
-                    Text(editor.trying?.goal.rawValue ?? "").foregroundStyle(.secondary)
-                    Spacer()
-                    Button("Apply") { editor.apply() }.disabled(!editor.ready || comparing)
-                }.frame(minHeight: 40)
-            } else if let style = current.style {
-                HStack {
-                    Text(style.rawValue).lineLimit(1)
-                    Slider(
-                        value: Binding(
-                            get: { editor.history.current.amount },
-                            set: { editor.history.intensity($0) }), in: 0...1
-                    ) {
-                        Text("Intensity")
-                    } onEditingChanged: { moving in
-                        if moving { editor.history.beginDrag() } else { editor.history.endDrag() }
-                    }
-                    Text("\(Int((current.amount * 100).rounded()))%").monospacedDigit()
-                    Button("Reset") { editor.history.reset() }
-                }.frame(minHeight: 40)
-            } else if current.hasOverrides {
-                HStack {
-                    Text("Manual adjustments").foregroundStyle(.secondary)
-                    Spacer()
-                    Button("Reset") { editor.history.reset() }
-                }.frame(minHeight: 40)
-            } else if let pick {
-                HStack {
-                    Text(pick.goal.corrective ? "Suggested fix" : "Creative idea").foregroundStyle(.secondary)
-                    Spacer()
-                    Button("Preview \(pick.goal.rawValue)") {
-                        editor.trying = EditSuggestion(
-                            goal: pick.goal, recipe: current.selecting(pick),
-                            effect: pick.effect, evidence: pick.evidence, limitation: pick.limitation)
-                    }
-                }.frame(minHeight: 40)
-            } else {
-                Text(report.keep).foregroundStyle(.secondary).frame(minHeight: 28)
-            }
-            if !report.options.isEmpty {
-                HStack(spacing: 4) {
-                    ScrollViewReader { scroll in
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            LazyHStack(alignment: .top, spacing: 12) {
-                                StyleTile(editor: editor, idea: nil, recommended: false).id("original")
-                                ForEach(Array(report.options.prefix(expanded ? report.options.count : limit))) { idea in
-                                    StyleTile(editor: editor, idea: idea, recommended: pick?.goal == idea.goal).id(
-                                        idea.goal.rawValue)
-                                }
-                            }
-                        }.onChange(of: expanded) {
-                            withAnimation {
-                                scroll.scrollTo(
-                                    expanded ? report.options.last?.goal.rawValue ?? "original" : "original",
-                                    anchor: expanded ? .trailing : .leading)
-                            }
-                        }
-                    }
-                    if report.options.count > limit {
-                        Button(expanded ? "Less" : "More", systemImage: expanded ? "chevron.left" : "ellipsis.circle") {
-                            expanded.toggle()
-                        }.labelStyle(.iconOnly).frame(width: 36, height: 60)
-                            .accessibilityLabel(expanded ? "Fewer styles" : "More styles")
-                    }
-                }.frame(height: 88)
-            }
-            if current.hasOverrides && !report.options.isEmpty {
-                Text("Manual values stay fixed across styles. Reset clears all.")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-        }.font(.subheadline.weight(.medium)).padding(.horizontal, 16)
-    }
-
-    private var actions: some View {
-        HStack {
-            if photo.editable {
-                Button(adjusting ? "Done" : "Adjust", systemImage: adjusting ? "checkmark" : "slider.horizontal.3") {
-                    adjusting.toggle()
-                }
-                .disabled(editor.trying != nil || editor.preparing)
-                .frame(minHeight: 44)
-                Button("Compare original", systemImage: "rectangle.split.2x1") { compare.toggle() }
-                    .labelStyle(.iconOnly).accessibilityValue(compare ? "Original" : "Edited")
-                    .frame(width: 44, height: 44)
-                    .tint(compare ? Color.signal : .white)
-                    .disabled(editor.request.recipe.isOriginal && !photo.framed)
-            }
-            Spacer()
-            if busy || state == .saving { ProgressView() }
-            if !busy && state != .saving {
-                let recipe = editor.history.current
-                let canExport = photo.editable && (photo.framed || !recipe.isOriginal) && editor.trying == nil
-                if canExport {
-                    Button(state.protected ? "Export…" : "Save…") { saving = true }
-                        .buttonStyle(ReviewSaveStyle())
-                        .confirmationDialog("Save a new photo", isPresented: $saving, titleVisibility: .visible) {
-                            if state.canSave { Button("Save Original") { save(.original) } }
-                            Button(recipe.isOriginal ? "Save Framed" : "Save Edited") { save(.edited(recipe)) }
-                                .disabled(!editor.ready)
-                            if state.canSave { Button("Save Both") { save(.both(recipe)) }.disabled(!editor.ready) }
-                            Button("Cancel", role: .cancel) {}
-                        } message: {
-                            Text(state.protected
-                                 ? "Export a separate SDR JPEG with selected camera details. Your source stays unchanged."
-                                 : recipe.isOriginal
-                                    ? "Save Framed alone keeps only the cropped SDR JPEG. Save Both also keeps the full original with HDR and metadata."
-                                    : PhotoRenderer.exportNote)
-                        }
-                } else if state.canSave {
-                    Button(state == .failed ? "Retry Original" : "Save Original") { save(.original) }
-                        .buttonStyle(ReviewSaveStyle())
-                }
-            }
-        }
-        .font(.subheadline.bold())
-        .padding(.horizontal, 18)
+        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+        .background(Color.darkroom)
     }
 }
 
-private struct StyleTile: View {
-    let editor: PhotoEditor
-    let idea: EditSuggestion?
-    let recommended: Bool
-    @State private var image: CGImage?
-    @State private var loaded: PhotoEditor.Request?
+private struct SaveOptions: View {
+    let choices: SavePresentation
+    let ready: Bool
+    let recipe: EditRecipe
+    let save: (SaveChoice) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var type
 
     var body: some View {
-        let recipe = idea.map { editor.history.current.selecting($0) } ?? EditRecipe()
-        let work = PhotoEditor.Request(id: editor.photo.id, recipe: recipe)
-        let selected = idea.map { editor.request.recipe.style == $0.goal } ?? (editor.request.recipe == EditRecipe())
-        let name = idea?.goal.rawValue ?? (editor.photo.framed ? "As framed" : "Original")
-        Button {
-            editor.choose(idea)
-        } label: {
-            VStack(spacing: 5) {
-                ZStack(alignment: .topTrailing) {
-                    if let image, loaded == work {
-                        Image(decorative: image, scale: 1).resizable().scaledToFill()
-                            .frame(width: 76, height: 60).clipped()
-                    } else {
-                        Color.white.opacity(0.06).frame(width: 76, height: 60)
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    if choices.state.canSave {
+                        Button { save(.both(recipe)) } label: {
+                            Label("Save Both", systemImage: "square.stack").frame(maxWidth: .infinity)
+                        }.buttonStyle(StudioAction()).disabled(!ready)
+                        Text("Keep the full original and a separate SDR JPEG in Photos.")
+                            .font(.subheadline).foregroundStyle(Color.quiet)
                     }
-                    if recommended {
-                        Image(systemName: "star.fill").font(.caption2).padding(4)
-                            .background(.black.opacity(0.73), in: Circle()).foregroundStyle(Color.signal).padding(4)
+                    Button { save(.edited(recipe)) } label: {
+                        Label(choices.copyTitle, systemImage: "photo.badge.plus")
+                            .font(.headline).frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    }.disabled(!ready)
+                    Text(choices.disclosure).font(.subheadline).foregroundStyle(Color.quiet)
+                    if choices.state.canSave {
+                        Button { save(.original) } label: {
+                            Label("Save Original", systemImage: "photo")
+                                .font(.headline).frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        }
+                        Text("Keep the complete file with original metadata and any HDR data. Changes made here won’t be saved.")
+                            .font(.subheadline).foregroundStyle(Color.quiet)
                     }
-                }
-                .clipShape(RoundedRectangle(cornerRadius: 9))
-                .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(selected ? Color.signal : .clear, lineWidth: 2))
-                Text(name).font(.caption.weight(.medium)).lineLimit(1).minimumScaleFactor(0.8)
+                }.padding(.horizontal, 24).padding(.vertical, 12)
             }
-            .foregroundStyle(selected ? Color.signal : Color.white)
+            .background(Color.darkroom.ignoresSafeArea())
+            .navigationTitle("Save to Photos").navigationBarTitleDisplayMode(.inline)
+            .toolbar { Button("Cancel") { dismiss() } }
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(recommended ? "\(name), recommended" : name)
-        .accessibilityAddTraits(selected ? .isSelected : [])
-        .task(id: work, priority: .utility) {
-            guard loaded != work else { return }
-            let thumb = try? await editor.thumbnails.thumbnail(editor.photo, recipe: recipe)
-            guard !Task.isCancelled else { return }
-            image = thumb
-            loaded = work
-        }
-    }
-}
-
-private struct ReviewSaveStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label.padding(.horizontal, 18).frame(minHeight: 44)
-            .foregroundStyle(.black).background(Color.signal, in: Capsule())
-            .opacity(configuration.isPressed ? 0.7 : 1)
-    }
-}
-
-private struct AdjustmentPanel: View {
-    let editor: PhotoEditor
-    @State private var group = EditGroup.light
-    @State private var control = EditControl.exposure
-
-    var body: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 16) {
-                Picker("Adjustments", selection: $group) {
-                    ForEach(EditGroup.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                }
-                .pickerStyle(.segmented)
-                .onChange(of: group) { control = group.controls[0] }
-                Button("Reset") { editor.history.reset() }
-                    .disabled(editor.history.current.isOriginal)
-            }
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 16) {
-                    ForEach(group.controls, id: \.self) { item in
-                        Button(item.rawValue) { control = item }
-                            .foregroundStyle(item == control ? Color.signal : Color.white)
-                            .accessibilityAddTraits(control == item ? .isSelected : [])
-                            .frame(minHeight: 38)
-                            .overlay(alignment: .bottom) {
-                                if editor.history.current[item] != 0 {
-                                    Circle().fill(Color.signal).frame(width: 4, height: 4)
-                                }
-                            }
-                    }
-                }
-            }.id(group)
-            HStack(spacing: 12) {
-                Slider(
-                    value: Binding(
-                        get: { editor.history.current[control] },
-                        set: { editor.history.adjust(control, to: $0) }),
-                    in: control.range, step: control.step
-                ) {
-                    Text(control.rawValue)
-                } onEditingChanged: { moving in
-                    if moving { editor.history.beginDrag() } else { editor.history.endDrag() }
-                }
-                .accessibilityValue(control.display(editor.history.current[control]))
-                Button(control.display(editor.history.current[control])) { editor.history.adjust(control, to: 0) }
-                    .monospacedDigit().frame(minWidth: 68, minHeight: 40)
-                    .accessibilityLabel("Reset \(control.rawValue)")
-            }
-        }
-        .font(.subheadline.weight(.medium)).padding(.horizontal, 20)
+        .presentationDetents(type.isAccessibilitySize ? [.large] :
+            [.height(choices.state.canSave ? 475 : 246), .large])
+        .presentationDragIndicator(.visible)
     }
 }
 

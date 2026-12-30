@@ -7,6 +7,8 @@ struct CameraView: View {
     @Environment(\.openURL) private var openURL
     @StateObject private var model = CameraViewModel()
     @State private var lastFlash = 0
+    @State private var saveConfirmed = false
+    @State private var confirmedAlignment = false
     @State private var appeared = false
     @State private var focusPoint: CGPoint?
     @State private var importing = false
@@ -14,9 +16,12 @@ struct CameraView: View {
     @State private var comparing = false
     @State private var reviewingFile = false
     #endif
-    @State private var exposureOpen = false
+    @AppStorage("camera.introduction.v1") private var introduced = false
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    @State private var exposureOpen = StudioFixture.name == "exposure"
+    @State private var help = false
     #if DEBUG && targetEnvironment(simulator)
-    @State private var settings = ProcessInfo.processInfo.arguments.contains("-FramerPerformance")
+    @State private var settings = ProcessInfo.processInfo.arguments.contains("-FramerPerformance") || StudioFixture.name == "settings"
     #else
     @State private var settings = false
     #endif
@@ -26,9 +31,9 @@ struct CameraView: View {
 
     var body: some View {
         ZStack {
-            Color(white: 0.045).ignoresSafeArea()
+            Color.black.ignoresSafeArea()
             if let editor = model.editor {
-                PhotoReviewView(editor: editor, busy: model.busy, state: model.originalState,
+                PhotoReviewView(editor: editor, haptics: model.preferences.haptics, busy: model.busy, state: model.originalState,
                                 retake: model.retake, save: model.save)
                     .id(editor.photo.id)
                     .onAppear {
@@ -53,9 +58,10 @@ struct CameraView: View {
                 }
             }
         }
+        .foregroundStyle(Color.paper)
         .background { OrientationReader(changed: model.rotate) }
         .background {
-            HardwareShutter(enabled: model.canShoot && !settings && !picking && !importing) {
+            HardwareShutter(enabled: model.canShoot && !settings && !help && !picking && !importing) {
                 exposureOpen = false
                 model.shutter()
             }
@@ -74,13 +80,30 @@ struct CameraView: View {
         .onReceive(NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification)) { _ in
             model.thermalChanged()
         }
+        .task(id: model.completedSaves) {
+            guard model.completedSaves > 0 else { return }
+            AccessibilityNotification.Announcement(model.saveNotice).post()
+            saveConfirmed = true
+            do { try await Task.sleep(for: .seconds(1.6)) } catch { return }
+            saveConfirmed = false
+        }
         .task(id: model.shutterCount) {
             guard model.shutterCount > 0 else { return }
             DisplayCheckpoint.next { model.feedbackDisplayed() }
             do { try await Task.sleep(for: .milliseconds(85)) } catch { return }
             lastFlash = model.shutterCount
         }
-        .sensoryFeedback(.impact(weight: .light), trigger: model.shutterCount) { _, _ in model.preferences.haptics }
+        .sensoryFeedback(Studio.feedback, trigger: model.shutterCount) { _, _ in model.preferences.haptics }
+        // AE/AF can settle more than once during a single confirmed match.
+        .onChange(of: model.guide.phase) { _, phase in
+            if phase != .ready { confirmedAlignment = false }
+        }
+        .onChange(of: model.ready) { _, ready in
+            if ready && !confirmedAlignment { confirmedAlignment = true }
+        }
+        .sensoryFeedback(Studio.feedback, trigger: confirmedAlignment) { _, ready in
+            ready && model.preferences.haptics
+        }
         .task { await model.observeHardware() }
         .task { await model.observeReadiness() }
         .task { await model.observe() }
@@ -91,6 +114,11 @@ struct CameraView: View {
         }
         .onChange(of: model.zooming) { _, zooming in if zooming { focusPoint = nil } }
         .onChange(of: model.geometry) { focusPoint = nil }
+        .sheet(isPresented: $help) {
+            NavigationStack {
+                CameraHelp().toolbar { Button("Done") { help = false } }
+            }
+        }
         .sheet(isPresented: $settings) { CameraSettings(model: model) }
         .photosPicker(isPresented: $picking, selection: $selection, matching: .images, preferredItemEncoding: .current)
         .onChange(of: selection) { _, item in
@@ -115,7 +143,9 @@ struct CameraView: View {
             // simulator demo's separate Vision pass alongside the measurements.
             guard !model.testing, ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
             let args = ProcessInfo.processInfo.arguments
-            if args.contains("-FramerGuide") { model.mode = .guide }
+            if args.contains("-FramerGuide") || ["guide", "align", "ready", "target", "search"].contains(StudioFixture.name) {
+                model.mode = .guide
+            }
             if args.contains("-FramerDiagnostics") { model.diagnostics = true }
             let fixture = URL.documentsDirectory.appendingPathComponent(
                 args.contains("-FramerReview") ? "FramerReview.jpg" : "FramerTest.jpg")
@@ -143,6 +173,26 @@ struct CameraView: View {
         landscape ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
     }
 
+    private var hardware: CameraControls {
+        #if DEBUG && targetEnvironment(simulator)
+        if model.testing && StudioFixture.camera {
+            var sample = CameraControls()
+            sample.scale = ZoomScale(bounds: 1...16, switchFactors: [2, 6], wideIndex: 1, nativeCrops: [4])
+            sample.zoom = 2
+            sample.canSwitch = true
+            sample.flashModes = [.off, .auto, .on]
+            sample.exposure = -2...2
+            return sample
+        }
+        #endif
+        return model.controls
+    }
+
+    private var introduction: Bool {
+        !introduced && (!model.testing || StudioFixture.name == "welcome") &&
+            model.target == nil && !model.tracker.locked && model.suggestion == nil && model.countdown == nil
+    }
+
     private var cameraBody: some View {
         let layout = landscape ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
         return layout {
@@ -151,10 +201,18 @@ struct CameraView: View {
                 GeometryReader { proxy in
                     Group {
                         #if DEBUG
-                        if let test = model.testImage {
+                        if let test = model.testImage, model.mode == .photo, let format = StudioFixture.format {
+                            // Exercise aspect fill without changing saved preferences or mapping static evidence to a crop.
+                            Color.black.aspectRatio(format.ratio(landscape: landscape), contentMode: .fit)
+                                .overlay { Image(decorative: test.image, scale: 1).resizable().scaledToFill() }
+                                .clipped()
+                                .overlay { overlays }
+                                .overlay(alignment: .bottom) { opticalOverlay }
+                        } else if let test = model.testImage {
                             Image(decorative: test.image, scale: 1)
                                 .resizable().scaledToFit()
                                 .overlay { overlays }
+                                .overlay(alignment: .bottom) { opticalOverlay }
                                 .accessibilityLabel("Static test image")
                         } else { viewfinder }
                         #else
@@ -165,53 +223,61 @@ struct CameraView: View {
                 }
                 guidance.opacity(model.controlsFullscreen ? 0 : 1)
                 if !model.testing && model.preferences.behavior.automatic {
-                    Text(model.pendingCount > 0 ? "Saving \(model.pendingCount) · Full original only" :
+                    Text(model.pendingCount > 0 ? "Saving \(model.pendingCount) · Full original" :
                          model.preferences.behavior == .quick ? "Quick · Full original only" : "Auto-save original + review")
-                        .font(.caption2.weight(.medium)).foregroundStyle(Color.signal)
-                        .padding(.bottom, 4)
+                        .font(Studio.caption).foregroundStyle(Color.quiet)
+                        .lineLimit(1).minimumScaleFactor(0.7).padding(.bottom, 3)
                 }
             }
             controls
             modes.opacity(model.controlsFullscreen ? 0 : 1)
         }
+        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+        .onChange(of: model.mode) { exposureOpen = false }
+        .onChange(of: model.shutterCount) { if !introduced { introduced = true } }
+    }
+
+    private var displayedAspect: PhotoAspect {
+        if model.testing && model.mode == .photo, let format = StudioFixture.format { return format }
+        return model.preferences.aspect
     }
 
     private var toolbar: some View {
         rail {
-            if model.testing {
-                Text("TEST").font(.caption.bold()).tracking(1).frame(width: 44, height: 44)
+            if model.testing && !StudioFixture.camera {
+                Text("TEST").font(Studio.caption).foregroundStyle(Color.quiet).frame(width: 44)
             } else {
-                if model.controls.flashModes.count > 1 { flashMenu }
+                flashMenu
+                Spacer(minLength: 0)
                 timerMenu
+                Spacer(minLength: 0)
                 Menu {
                     Picker("Frame", selection: $model.preferences.aspect) {
                         ForEach(PhotoAspect.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                     }
                 } label: {
-                    Text(model.preferences.aspect.rawValue).font(.subheadline.bold()).frame(width: 46, height: 44)
+                    Text(displayedAspect.rawValue)
+                        .font(Studio.value).lineLimit(1).minimumScaleFactor(0.64)
+                        .foregroundStyle(displayedAspect == .standard ? Color.paper : .signal)
+                        .frame(width: 54, height: 44)
                 }
                 .accessibilityLabel("Photo aspect ratio")
-                .accessibilityValue(model.preferences.aspect.rawValue)
+                .accessibilityValue(displayedAspect.rawValue)
                 .disabled(model.busy || model.countdown != nil)
             }
             Spacer(minLength: 0)
             if model.undoChange != nil && !model.testing && model.status == .running {
-                Button("Undo", systemImage: "arrow.uturn.backward", action: model.undoAdjustment)
-                    .labelStyle(.iconOnly).foregroundStyle(Color.signal).frame(width: 44, height: 44)
+                Button(action: model.undoAdjustment) { ToolIcon(name: "arrow.uturn.backward", active: true) }
+                    .accessibilityLabel("Undo camera adjustment")
                     .disabled(model.settingPending || model.busy || model.zooming || model.countdown != nil)
-            }
-            Spacer(minLength: 0)
-            if model.controls.canSwitch && !model.testing {
-                Button("Switch camera", systemImage: "arrow.triangle.2.circlepath.camera", action: model.switchCamera)
-                    .font(.title3).labelStyle(.iconOnly).frame(width: 44, height: 44)
-                    .disabled(model.status != .running || model.busy || model.hasPending || model.zooming || model.countdown != nil || model.settingPending)
+                Spacer(minLength: 0)
             }
             Button { model.preferences.grid.toggle() } label: {
-                Image(systemName: "grid").frame(width: 44, height: 44)
-                    .foregroundStyle(model.grid ? Color.signal : .white)
+                ToolIcon(name: model.grid ? "grid.circle.fill" : "grid", active: model.grid)
             }
             .accessibilityLabel("Thirds grid")
             .accessibilityValue(model.grid ? "On" : "Off")
+            Spacer(minLength: 0)
             Menu {
                 Button("Camera settings", systemImage: "gearshape") { settings = true }
                 Button("Choose photo…", systemImage: "photo.on.rectangle") { picking = true }
@@ -230,19 +296,19 @@ struct CameraView: View {
                     Button("Return to camera", systemImage: "camera", action: model.returnToCamera)
                 }
                 #endif
-            } label: { Image(systemName: "ellipsis.circle").frame(width: 44, height: 44) }
+            } label: { ToolIcon(name: "ellipsis.circle") }
             .accessibilityLabel("Viewfinder options")
             .disabled(model.busy || model.hasPending || model.countdown != nil)
         }
         .tint(.white)
-        .padding(landscape ? .vertical : .horizontal, 6)
-        .frame(width: landscape ? 52 : nil, height: landscape ? nil : 46)
+        .padding(landscape ? .vertical : .horizontal, Studio.gutter)
+        .frame(width: landscape ? 52 : nil, height: landscape ? nil : 50)
     }
 
     private var flashMenu: some View {
         Menu {
             Picker("Flash", selection: $model.flash) {
-                ForEach(model.controls.flashModes, id: \.rawValue) { mode in
+                ForEach(hardware.flashModes, id: \.rawValue) { mode in
                     Text(mode == .auto ? "Auto" : mode == .on ? "On" : "Off").tag(mode)
                 }
             }
@@ -251,7 +317,7 @@ struct CameraView: View {
                 .foregroundStyle(model.flash == .off ? .white : Color.signal)
                 .frame(width: 44, height: 44)
         }
-        .disabled(model.controls.flashModes.count < 2 || model.busy || model.countdown != nil)
+        .disabled(hardware.flashModes.count < 2 || model.busy || model.countdown != nil)
         .accessibilityLabel("Flash")
         .accessibilityValue(model.flash == .auto ? "Auto" : model.flash == .on ? "On" : "Off")
     }
@@ -269,7 +335,7 @@ struct CameraView: View {
                 if model.timerSeconds > 0 { Text("\(model.timerSeconds)").font(.caption.bold()) }
             }
             .foregroundStyle(model.timerSeconds == 0 ? .white : Color.signal)
-            .frame(width: 44, height: 44)
+            .frame(minWidth: 44, minHeight: 44)
         }
         .accessibilityLabel("Self-timer")
         .accessibilityValue(model.timerSeconds == 0 ? "Off" : "\(model.timerSeconds) seconds")
@@ -297,10 +363,14 @@ struct CameraView: View {
                 overlays
                 if lastFlash != model.shutterCount { Color.black.opacity(0.45).allowsHitTesting(false) }
                 if let focusPoint {
-                    RoundedRectangle(cornerRadius: 7)
-                        .stroke(.yellow, lineWidth: 1.5)
-                        .frame(width: 60, height: 60)
-                        .shadow(radius: 1)
+                    FrameMarks(color: .yellow, length: 14, weight: 1.8)
+                        .frame(width: 58, height: 58)
+                        .overlay(alignment: .trailing) {
+                            Image(systemName: "sun.max.fill").font(.caption2)
+                                .foregroundStyle(.yellow).offset(x: 21).shadow(radius: 1)
+                        }
+                        .id(focusID)
+                        .transition(reduced ? .identity : .scale(scale: 1.18).combined(with: .opacity))
                         .position(focusPoint)
                         .allowsHitTesting(false)
                 }
@@ -308,16 +378,7 @@ struct CameraView: View {
                     Text("\(seconds)").font(.system(size: 80, weight: .light, design: .rounded))
                         .contentTransition(.numericText(countsDown: true))
                         .shadow(radius: 6).allowsHitTesting(false)
-                } else {
-                    VStack {
-                        Spacer()
-                        if exposureOpen && model.controls.exposure.lowerBound < model.controls.exposure.upperBound { exposureStrip }
-                        else if model.controls.scale.bounds.upperBound > model.controls.scale.bounds.lowerBound {
-                            ZoomStrip(model: model)
-                        }
-                    }
-                    .padding(.bottom, 10)
-                }
+                } else { opticalOverlay }
             }
         }
         .clipped()
@@ -330,7 +391,7 @@ struct CameraView: View {
         .task(id: focusID) {
             guard focusPoint != nil else { return }
             do { try await Task.sleep(for: .milliseconds(900)) } catch { return }
-            withAnimation(.easeOut(duration: 0.15)) { focusPoint = nil }
+            withAnimation(Studio.motion(reduced)) { focusPoint = nil }
         }
     }
 
@@ -343,18 +404,26 @@ struct CameraView: View {
             if model.grid && model.target == nil { ThirdsGrid().allowsHitTesting(false) }
             if model.mode == .guide { GuideOverlay(model: model) }
             if model.coaching || model.diagnostics { CompositionOverlay(model: model) }
-            ViewfinderGestures(model: model) { point in
-                guard model.controls.canMeterOrFocus else { return }
-                focusPoint = point
-                focusID += 1
-                model.focus(at: point)
-            }
+            ViewfinderGestures(model: model, focus: acquireFocus)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Viewfinder")
+                .accessibilityActions {
+                    if model.status == .running && model.controls.canMeterOrFocus {
+                        Button("Focus at center") {
+                            acquireFocus(at: CGPoint(x: model.viewport.width / 2, y: model.viewport.height / 2))
+                        }
+                    }
+                    if model.coaching, !model.tracker.locked, model.tracker.misses == 0, let subject = model.tracker.current {
+                        Button("Lock composition subject") { model.lockSubject(at: subject.center) }
+                    }
+                }
             if model.tracker.locked {
                 Button(action: model.releaseSubject) {
                     Label("Release", systemImage: "lock.fill")
                         .font(.caption.weight(.semibold)).foregroundStyle(Color.signal)
                         .padding(.horizontal, 12).padding(.vertical, 9)
-                        .background(.black.opacity(0.72), in: Capsule())
+                        .background(Studio.overPhoto, in: RoundedRectangle(cornerRadius: 9))
+                        .frame(minHeight: 44).contentShape(Rectangle())
                 }
                 .accessibilityLabel("Release composition subject")
                 .padding(10)
@@ -363,44 +432,106 @@ struct CameraView: View {
         .clipped()
     }
 
-    private var exposureStrip: some View {
-        HStack(spacing: 10) {
-            Button(String(format: "%+.1f EV", model.controls.bias)) { model.expose(0) }
-                .font(.caption.monospacedDigit().bold()).frame(width: 58)
-                .accessibilityLabel("Reset exposure compensation")
-            Slider(value: Binding(get: { model.pendingBias ?? model.controls.bias }, set: model.expose),
-                   in: model.controls.exposure, step: 0.1)
-                .accessibilityLabel("Exposure compensation")
-            Button { exposureOpen = false } label: {
-                Image(systemName: "checkmark").frame(width: 36, height: 44)
-            }
-            .accessibilityLabel("Done")
+    private func acquireFocus(at point: CGPoint) {
+        guard model.controls.canMeterOrFocus, !model.busy else { return }
+        withAnimation(Studio.motion(reduced)) { focusPoint = point; focusID += 1 }
+        model.focus(at: point)
+    }
+
+    private var lensesBelow: Bool {
+        model.mode == .photo && !introduction && model.hint == nil && model.countdown == nil
+    }
+
+    @ViewBuilder private var opticalOverlay: some View {
+        if !lensesBelow && model.countdown == nil && !model.controlsFullscreen {
+            // Use the pinned reference, not each noisy registration sample.
+            let rect = model.target?.item.rect
+            let top = rect.map { $0.maxY > 0.83 && $0.minY > 0.17 } ?? false
+            lensControls
+                .padding(top ? .top : .bottom, rect == nil ? Studio.gap : 17)
+                .frame(maxHeight: .infinity, alignment: top ? .top : .bottom)
         }
-        .padding(.horizontal, 14)
-        .background(.black.opacity(0.72), in: Capsule())
-        .padding(.horizontal, 14)
+    }
+
+    @ViewBuilder private var lensControls: some View {
+        let supported = hardware.exposure.lowerBound < hardware.exposure.upperBound
+        if exposureOpen && supported {
+            HStack(spacing: 4) {
+                let bias = model.pendingBias ?? model.controls.bias
+                Button { model.expose(0) } label: {
+                    Text(String(format: "%+.1f EV", bias))
+                        .font(Studio.value).lineLimit(1).minimumScaleFactor(0.7)
+                        .frame(width: 74, height: 44).contentShape(Rectangle())
+                }
+                .accessibilityLabel("Reset exposure compensation")
+                .accessibilityValue(String(format: "%.1f EV", bias))
+                Slider(value: Binding(get: { bias }, set: model.expose), in: hardware.exposure, step: 0.1)
+                    .accessibilityLabel("Exposure compensation")
+                Button { withAnimation(Studio.motion(reduced)) { exposureOpen = false } } label: {
+                    ToolIcon(name: "checkmark")
+                }
+                    .accessibilityLabel("Done adjusting exposure")
+            }
+            .background(Studio.overPhoto, in: RoundedRectangle(cornerRadius: 14))
+            .padding(.horizontal, 10)
+        } else {
+            ZStack(alignment: .trailing) {
+                if hardware.scale.bounds.lowerBound < hardware.scale.bounds.upperBound {
+                    ZoomStrip(model: model, hardware: hardware, floating: !lensesBelow)
+                        .padding(.horizontal, supported ? 50 : 4)
+                        .frame(maxWidth: .infinity)
+                }
+                if supported {
+                    Button { withAnimation(Studio.motion(reduced)) { exposureOpen = true } } label: {
+                        if model.controls.bias == 0 {
+                            ToolIcon(name: "plusminus", floating: !lensesBelow)
+                        } else {
+                            Text(String(format: "%+.1f", model.controls.bias))
+                                .font(Studio.caption.monospacedDigit()).foregroundStyle(Color.signal)
+                                .frame(width: 44, height: 44).background(Studio.overPhoto, in: Circle())
+                        }
+                    }
+                    .accessibilityLabel("Exposure compensation")
+                    .accessibilityValue(String(format: "%.1f EV", model.controls.bias))
+                    .disabled(model.busy || model.countdown != nil)
+                    .padding(.trailing, 4)
+                }
+            }
+        }
     }
 
     private var guidance: some View {
         Group {
             if model.selecting { Text("Lift on a subject to lock") }
-            else if let hint = model.hint { Text(hint) }
+            else if let hint = model.hint { Text(hint).accessibilityAddTraits(.updatesFrequently) }
             else if model.countdown != nil { Text("Tap shutter to cancel") }
-            else if model.analysisFailed { Text("Analysis unavailable") }
+            else if introduction {
+                HStack(spacing: Studio.gap) {
+                    Button { help = true; introduced = true } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "questionmark.circle").foregroundStyle(Color.signal)
+                            Text(model.mode.instruction).font(.footnote.weight(.medium))
+                                .lineLimit(2).minimumScaleFactor(0.75).multilineTextAlignment(.leading)
+                        }.frame(maxWidth: .infinity, minHeight: Studio.touch, alignment: .leading)
+                    }.accessibilityHint("How to use Photo, Coach and Guide")
+                    Button { introduced = true } label: { ToolIcon(name: "xmark") }
+                        .accessibilityLabel("Dismiss introduction")
+                }
+            } else if lensesBelow {
+                lensControls
+            } else if model.analysisFailed { Text("Analysis unavailable") }
             else if model.settingPending { Text("Checking camera…") }
             else if let proposal = model.suggestion, !exposureOpen {
                 CapturePrompt(proposal: proposal, model: model)
-            }
-            else if model.mode == .guide { GuidePanel(model: model) }
+            } else if model.mode == .guide { GuidePanel(model: model) }
             else if model.coaching { CoachVerdict(model: model) }
-            else { Color.clear.frame(height: 1) }
         }
-        .foregroundStyle(.secondary)
-        .font(.subheadline.weight(.medium))
+        .buttonStyle(.plain)
+        .font(Studio.cue)
         .multilineTextAlignment(.center)
-        .padding(.horizontal, 12)
-        .frame(height: model.mode == .guide ? 68 : 52)
-        .sensoryFeedback(.impact(weight: .light), trigger: model.ready) { _, ready in ready && model.preferences.haptics }
+        .padding(.horizontal, Studio.gutter)
+        .frame(maxWidth: .infinity).frame(height: 66)
+        .animation(Studio.motion(reduced), value: model.hint)
     }
 
     private var controls: some View {
@@ -410,122 +541,138 @@ struct CameraView: View {
             } label: {
                 if let recent = model.recent?.thumbnail {
                     Image(decorative: recent, scale: 1).resizable().scaledToFill()
-                        .frame(width: 46, height: 46).clipShape(RoundedRectangle(cornerRadius: 10))
+                        .frame(width: 46, height: 46).clipShape(RoundedRectangle(cornerRadius: 9))
                 } else {
-                    Image(systemName: "photo").frame(width: 46, height: 46)
-                        .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+                    Image(systemName: "photo.on.rectangle").font(.title3)
+                        .frame(width: 46, height: 46)
+                        .background(.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
                 }
             }
-            .tint(.white)
+            .overlay(alignment: .bottomTrailing) {
+                if saveConfirmed {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.headline).foregroundStyle(.black, Color.signal)
+                        .background(.black, in: Circle()).offset(x: 5, y: 5)
+                        .allowsHitTesting(false).accessibilityHidden(true)
+                }
+            }
+            .animation(Studio.motion(reduced), value: saveConfirmed)
+            .accessibilityValue(saveConfirmed ? model.saveNotice : "")
             .accessibilityLabel(model.recent == nil ? "Choose photo" : "Edit last saved photo")
             .disabled(model.busy || model.hasPending || model.countdown != nil)
-            Spacer()
-            #if DEBUG
-            if model.testing {
-                Button("Open image", systemImage: "photo", action: { reviewingFile = false; importing = true })
-                    .labelStyle(.iconOnly)
-                    .font(.subheadline.bold()).buttonStyle(.bordered).buttonBorderShape(.capsule)
-                    .disabled(model.busy).frame(height: 76)
-            } else { shutter }
-            #else
+            Spacer(minLength: 0)
             shutter
-            #endif
-            Spacer()
-            if model.controls.exposure.lowerBound < model.controls.exposure.upperBound {
-                exposureButton
-            } else { Color.clear.frame(width: 46, height: 46) }
-        }
-        .padding(landscape ? .vertical : .horizontal, landscape ? 16 : 32)
-        .frame(width: landscape ? 90 : nil, height: landscape ? nil : 82)
-    }
-
-    private var exposureButton: some View {
-        Button { exposureOpen.toggle() } label: {
-            VStack(spacing: 2) {
-                Image(systemName: "plusminus.circle").font(.title2)
-                if model.controls.bias != 0 {
-                    Text(String(format: "%+.1f", model.controls.bias)).font(.caption2.monospacedDigit())
-                }
+            Spacer(minLength: 0)
+            Group {
+                if hardware.canSwitch {
+                    Button(action: model.switchCamera) {
+                        Image(systemName: "arrow.triangle.2.circlepath").font(.title2.weight(.medium))
+                            .frame(width: 46, height: 46).background(.white.opacity(0.09), in: Circle())
+                    }
+                    .accessibilityLabel("Switch camera")
+                    .accessibilityValue(model.controls.front ? "Front" : "Rear")
+                    .disabled(model.busy || model.hasPending || model.zooming || model.countdown != nil || model.settingPending)
+                } else { Color.clear }
             }.frame(width: 46, height: 46)
         }
-        .tint(exposureOpen || model.controls.bias != 0 ? Color.signal : .white)
-        .accessibilityLabel("Exposure compensation")
-        .disabled(model.status != .running || model.busy || model.countdown != nil)
+        .buttonStyle(.plain)
+        .padding(landscape ? .vertical : .horizontal, landscape ? 22 : 34)
+        .frame(width: landscape ? 94 : nil, height: landscape ? nil : 86)
     }
 
     private var shutter: some View {
-        Button {
+        let ready = GuideDisplay(model).ready
+        return Button {
+            #if DEBUG
+            if model.testing { reviewingFile = false; importing = true; return }
+            #endif
             exposureOpen = false
             model.shutter()
         } label: {
             ZStack {
-                Circle().stroke(model.ready ? Color.signal : .white, lineWidth: 3)
+                Circle().strokeBorder(ready ? Color.signal : .paper, lineWidth: 3)
                 if model.busy { ProgressView() }
                 else if model.countdown != nil {
                     RoundedRectangle(cornerRadius: 6).fill(Color.signal).frame(width: 26, height: 26)
-                } else { Circle().fill(.white).padding(6) }
-            }.frame(width: 74, height: 74)
+                } else {
+                    Circle().fill(Color.paper).padding(7)
+                    if model.testing && !StudioFixture.camera {
+                        Image(systemName: "photo").font(.title2).foregroundStyle(.black)
+                    }
+                }
+            }.frame(width: 78, height: 78).contentShape(Circle())
+                .animation(Studio.motion(reduced), value: ready)
         }
-        .tint(.white)
-        .disabled(!model.canShoot)
-        .opacity(model.canShoot || model.busy ? 1 : 0.55)
-        .accessibilityLabel(model.countdown == nil ? "Take photo" : "Cancel timer")
+        .disabled(!model.canShoot && !model.testing)
+        .opacity(model.canShoot || model.busy || model.testing ? 1 : 0.5)
+        .accessibilityLabel(model.testing ? "Open test image" : model.countdown == nil ? "Take photo" : "Cancel timer")
     }
 
     private var modes: some View {
         rail {
-            ForEach(CameraMode.allCases, id: \.self) { mode($0) }
-        }
-        .padding(.vertical, 4)
-        .disabled(model.busy || model.countdown != nil)
-    }
-
-    private func mode(_ value: CameraMode) -> some View {
-        Button {
-            model.mode = value
-        } label: {
-            Text(value.rawValue.uppercased()).font(.caption.weight(.semibold)).tracking(1.8)
-                .foregroundStyle(model.mode == value ? Color.signal : .white.opacity(0.65))
-                .frame(width: landscape ? 76 : 96, height: landscape ? 62 : 44)
-                .background {
-                    if model.mode == value { Capsule().fill(.white.opacity(0.08)).padding(.vertical, 5) }
+            ForEach(CameraMode.allCases, id: \.self) { mode in
+                Button { model.mode = mode } label: {
+                    SectionTitle(title: mode.rawValue, selected: model.mode == mode)
                 }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(model.mode == mode ? .isSelected : [])
+            }
         }
-        .accessibilityAddTraits(model.mode == value ? .isSelected : [])
+        .frame(maxWidth: landscape ? 72 : 300, maxHeight: landscape ? 202 : 46)
+        .contentShape(Rectangle())
+        .simultaneousGesture(DragGesture(minimumDistance: 18).onEnded { gesture in
+            guard !model.busy, model.countdown == nil else { return }
+            model.mode = model.mode.swiped(gesture.translation)
+        })
+        .sensoryFeedback(.selection, trigger: model.mode) { _, _ in model.preferences.haptics }
+        .disabled(model.busy || model.countdown != nil)
     }
 }
 
 private struct ZoomStrip: View {
     let model: CameraViewModel
+    let hardware: CameraControls
+    let floating: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduced
 
     var body: some View {
-        let scale = model.controls.scale
-        let value = model.controls.zoom
+        let scale = hardware.scale
+        let value = hardware.zoom
         let between = !scale.presets.contains { abs($0 - value) < 0.01 }
+        ViewThatFits(in: .horizontal) {
+            lenses(scale, value, between).fixedSize(horizontal: true, vertical: false)
+            ScrollView(.horizontal) { lenses(scale, value, between) }.scrollIndicators(.hidden)
+        }
+        .frame(height: Studio.touch)
+        .background { if floating { Capsule().fill(Studio.overPhoto).padding(.vertical, 3) } }
+        .animation(Studio.motion(reduced), value: between)
+    }
+
+    private func lenses(_ scale: ZoomScale, _ value: Double, _ between: Bool) -> some View {
         HStack(spacing: 0) {
             if between {
-                Text(label(scale.displayed(value)))
-                    .font(.caption.monospacedDigit().bold()).foregroundStyle(Color.signal)
-                    .padding(.horizontal, 8)
-                Divider().frame(height: 15)
+                Text(label(scale.displayed(value))).foregroundStyle(Color.signal)
+                    .padding(.horizontal, Studio.gap).monospacedDigit()
+                    .accessibilityLabel("Current zoom \(label(scale.displayed(value)))")
             }
             ForEach(scale.presets, id: \.self) { factor in
                 let active = abs(factor - value) < 0.01
                 Button { model.zoom(to: factor, ramp: true) } label: {
                     Text(label(scale.displayed(factor)))
-                        .font(.caption.monospacedDigit().weight(.semibold))
-                        .foregroundStyle(active ? Color.signal : .white)
-                        .frame(minWidth: 46, minHeight: 42)
-                        .background { if active { Capsule().fill(.white.opacity(0.16)).padding(4) } }
+                        .font(.footnote.weight(active ? .bold : .medium)).monospacedDigit()
+                        .foregroundStyle(active ? Color.signal : .paper)
+                        .frame(minWidth: Studio.touch, minHeight: Studio.touch)
+                        .background { if active { Circle().fill(.white.opacity(0.17)).padding(6) } }
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
                 .accessibilityLabel("Zoom to " + label(scale.displayed(factor)))
+                .accessibilityAddTraits(active ? .isSelected : [])
             }
-        }
-        .padding(.horizontal, 2)
-        .background(.black.opacity(0.58), in: Capsule())
+        }.font(Studio.caption)
     }
 
     private func label(_ zoom: Double) -> String {
-        abs(zoom.rounded() - zoom) < 0.01 ? String(format: "%.0f×", zoom) : String(format: "%.1f×", zoom)
+        zoom.formatted(.number.precision(.fractionLength(0...2))) + "×"
     }
 }

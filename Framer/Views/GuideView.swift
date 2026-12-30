@@ -1,109 +1,165 @@
 import SwiftUI
 
+struct GuideDisplay {
+    let session: GuideSession
+    let ready: Bool
+    let still: Bool
+    var cue: GuideCue { session.alignment.cue }
+
+    @MainActor init(_ model: CameraViewModel) {
+        #if DEBUG && targetEnvironment(simulator)
+        if model.testing && StudioFixture.camera {
+            // Simulate inputs on a copy. Never publish static readiness to
+            // the camera, haptics or shutter.
+            var sample = model.guide
+            switch StudioFixture.name {
+            case "search": sample = GuideSession()
+            case "align": sample.observe(GuideMatch(region: CGRect(x: 0.31, y: 0.19, width: 0.63, height: 0.63), cue: .right))
+            case "ready":
+                for _ in 0..<2 { sample.observe(GuideMatch(region: .frame, cue: .aligned)) }
+            default: break
+            }
+            session = sample
+            ready = sample.phase == .ready
+            still = false
+            return
+        }
+        #endif
+        session = model.guide
+        ready = model.ready
+        still = model.testing
+    }
+}
+
 struct GuidePanel: View {
     let model: CameraViewModel
+    @State private var expanded = false
+    @Environment(\.accessibilityReduceMotion) private var reduced
 
     var body: some View {
+        let display = GuideDisplay(model)
         Group {
-            if let shot = model.target {
+            if let target = display.session.target {
                 HStack(spacing: 12) {
-                    Image(decorative: shot.item.preview, scale: 1)
-                        .resizable().scaledToFit().frame(width: 46, height: 58)
-                        .accessibilityLabel("Target framing")
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(shot.item.intent).font(.caption.weight(.medium)).foregroundStyle(.secondary)
-                        direction.font(.subheadline.weight(.semibold))
+                    Button { expanded = true } label: {
+                        Image(decorative: target.item.preview, scale: 1)
+                            .resizable().scaledToFit().frame(width: 58, height: 60)
+                            .overlay(alignment: .bottomTrailing) {
+                                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                                    .font(.system(size: 10, weight: .bold)).padding(4)
+                                    .background(Studio.overPhoto, in: Circle())
+                            }
+                            .contentShape(Rectangle())
                     }
-                    .lineLimit(1).minimumScaleFactor(0.78)
-                    Spacer(minLength: 0)
+                    .accessibilityLabel("Enlarge suggested photo")
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(target.item.intent).font(Studio.caption).foregroundStyle(Color.quiet)
+                        direction(display).font(Studio.cue)
+                    }
+                    .lineLimit(1).minimumScaleFactor(0.72)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityElement(children: .contain)
                     Button(action: model.endGuide) {
-                        Image(systemName: "arrow.triangle.2.circlepath")
-                            .font(.body).frame(width: 44, height: 44)
-                            .background(.white.opacity(0.09), in: Circle())
+                        Label("Skip", systemImage: "forward.end").font(.footnote.weight(.medium))
+                            .frame(minWidth: 48, minHeight: Studio.touch)
                     }
-                    .accessibilityLabel("Skip this shot and look for another")
+                    .accessibilityLabel("Skip and look for another shot")
                 }
-                .foregroundStyle(.white)
-                .id(shot.item.id)
+                .buttonStyle(.plain)
+                .onAppear {
+                    #if DEBUG && targetEnvironment(simulator)
+                    if StudioFixture.name == "target" { expanded = true }
+                    #endif
+                }
+                .sheet(isPresented: $expanded) {
+                    NavigationStack {
+                        VStack(spacing: 16) {
+                            Image(decorative: target.item.preview, scale: 1)
+                                .resizable().scaledToFit().accessibilityLabel("Suggested framing")
+                            Text(target.item.intent).font(.headline)
+                            if !target.item.reason.isEmpty {
+                                Text(target.item.reason).font(.subheadline)
+                                    .foregroundStyle(Color.quiet).multilineTextAlignment(.center)
+                            }
+                        }
+                        .padding().frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(.black)
+                        .navigationTitle("Suggested photo").navigationBarTitleDisplayMode(.inline)
+                        .toolbar { Button("Done") { expanded = false } }
+                    }.presentationDetents([.large])
+                }
             } else {
-                let scan = model.guide.inviteScan && !model.testing
-                Label(
-                    scan
-                        ? "Slowly scan the scene"
-                        : model.testing && model.discovery != nil ? "No clear shot here" : "Looking for a shot…",
-                    systemImage: scan ? "arrow.left.and.right" : "viewfinder"
-                )
-                .font(.subheadline.weight(.medium))
+                let scan = display.session.inviteScan && !display.still
+                Label(scan ? "Scan slowly for another angle" :
+                        display.still && model.discovery != nil ? "No clear shot here" : "Looking for a shot…",
+                      systemImage: scan ? "arrow.left.and.right" : "viewfinder")
+                    .font(.subheadline.weight(.medium)).foregroundStyle(Color.quiet)
             }
         }
-        .animation(.easeOut(duration: 0.18), value: model.guide.phase)
+        .animation(Studio.motion(reduced), value: display.session.phase)
+        .onChange(of: expanded) { model.explaining = expanded }
+        .onDisappear { model.explaining = false }
     }
 
-    @ViewBuilder private var direction: some View {
-        if model.testing {
+    @ViewBuilder private func direction(_ display: GuideDisplay) -> some View {
+        if display.ready {
+            Label("Ready to capture", systemImage: "checkmark.circle.fill").foregroundStyle(Color.signal)
+        } else if display.still {
             Text("Suggested view")
         } else if model.zooming {
             Text("Checking framing…")
         } else if let factor = model.suggestedZoom {
-            let displayed = model.controls.scale.displayed(factor)
-            Button {
-                model.zoom(to: factor, ramp: true)
-            } label: {
-                Label(
-                    "Use \(displayed.formatted(.number.precision(.fractionLength(0...2))))× zoom",
-                    systemImage: factor < model.controls.zoom ? "minus.magnifyingglass" : "plus.magnifyingglass"
-                )
-                .foregroundStyle(Color.signal)
-                .padding(.horizontal, 10).frame(minHeight: 39)
-                .background(Color.signal.opacity(0.12), in: Capsule())
+            let zoom = model.controls.scale.displayed(factor)
+            Button { model.zoom(to: factor, ramp: true) } label: {
+                Label("Use \(zoom.formatted(.number.precision(.fractionLength(0...2))))× zoom",
+                      systemImage: factor < model.controls.zoom ? "minus.magnifyingglass" : "plus.magnifyingglass")
+                    .foregroundStyle(Color.signal)
+                    .frame(minHeight: Studio.touch).contentShape(Rectangle())
             }
-        } else if model.alignment.cue == .tighter || model.alignment.cue == .wider {
-            Text("Zoom unavailable · Skip this shot")
-        } else if model.guide.phase == .ready && !model.ready {
+        } else if display.cue == .tighter || display.cue == .wider {
+            Text("Zoom unavailable")
+        } else if display.session.phase == .ready {
             Text("Checking camera…")
-        } else if model.guide.phase == .found {
+        } else if display.session.phase == .found {
             Text("Frame this view")
         } else {
-            let cue = model.alignment.cue
-            Label(cue.rawValue, systemImage: cue.symbol)
-                .foregroundStyle(model.ready ? Color.signal : .white)
-                .contentTransition(.opacity)
+            Label(display.cue.rawValue, systemImage: display.cue.symbol)
         }
     }
 }
 
 struct GuideOverlay: View {
     let model: CameraViewModel
+    @Environment(\.accessibilityReduceMotion) private var reduced
 
     var body: some View {
+        let display = GuideDisplay(model)
         GeometryReader { proxy in
-            if let region = model.alignment.region {
-                let box = region.pixels(in: proxy.size)
-                let ready = model.ready
-                let bounds = CGRect(origin: .zero, size: proxy.size)
-                let visible = ready ? bounds : box.intersection(bounds)
-                if !ready && region.area < 0.90 {
-                    Path { path in
-                        path.addRect(bounds)
-                        path.addRect(visible)
+            let bounds = CGRect(origin: .zero, size: proxy.size)
+            if let region = display.session.alignment.region {
+                let box = display.ready ? bounds : region.pixels(in: proxy.size).intersection(bounds)
+                if !box.isNull && min(box.width, box.height) > 16 {
+                    if !display.ready && region.area < 0.90 {
+                        Path { path in
+                            path.addRect(bounds)
+                            path.addRect(box)
+                        }.fill(.black.opacity(0.22), style: FillStyle(eoFill: true))
                     }
-                    .fill(.black.opacity(0.25), style: FillStyle(eoFill: true))
-                }
-                Path { path in
-                    let frame = visible.insetBy(dx: 5, dy: 5)
-                    for x in [frame.minX, frame.maxX] {
-                        for y in [frame.minY, frame.maxY] {
-                            path.move(to: CGPoint(x: x + (x < frame.midX ? 19 : -19), y: y))
-                            path.addLine(to: CGPoint(x: x, y: y))
-                            path.addLine(to: CGPoint(x: x, y: y + (y < frame.midY ? 19 : -19)))
-                        }
+                    FrameMarks(color: display.ready ? .signal : .white, length: display.ready ? 22 : 16,
+                               weight: display.ready ? 2.6 : 1.8)
+                        .frame(width: box.width - 12, height: box.height - 12)
+                        .position(x: box.midX, y: box.midY)
+                        .animation(Studio.motion(reduced), value: box)
+                        .animation(Studio.motion(reduced), value: display.ready)
+                    if [.left, .right, .up, .down].contains(display.cue) {
+                        Image(systemName: display.cue.symbol)
+                            .font(.title2.weight(.semibold)).foregroundStyle(.white)
+                            .frame(width: 42, height: 42).background(Studio.overPhoto, in: Circle())
+                            .position(x: bounds.midX, y: bounds.midY)
                     }
                 }
-                .stroke(ready ? Color.signal : .white, style: StrokeStyle(lineWidth: ready ? 3 : 2, lineCap: .round))
-                .shadow(color: .black.opacity(0.6), radius: 1)
             }
-        }
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
+        }.allowsHitTesting(false).accessibilityHidden(true)
     }
 }

@@ -8,6 +8,8 @@ actor ReviewWorker {
     private var id: UUID?
     private var small: CGImage?
     private var thumbnailID: UUID?
+    // The strip and expanded browser share at most one set of small tiles.
+    private var tiles: [(recipe: EditRecipe, image: CGImage)] = []
 
     func decode(_ file: CapturedFile, imported: Bool = false) throws -> ReviewPhoto {
         try Task.checkCancellation()
@@ -38,6 +40,7 @@ actor ReviewWorker {
         id = nil
         base = nil
         thumbnailID = nil
+        tiles.removeAll()
         small = nil
     }
 
@@ -50,14 +53,22 @@ actor ReviewWorker {
 
     func thumbnail(_ photo: ReviewPhoto, recipe: EditRecipe) throws -> CGImage {
         try Task.checkCancellation()
+        if thumbnailID == photo.id, let match = tiles.first(where: { $0.recipe == recipe }) {
+            return match.image
+        }
         let timing = CameraPerformance.Interval("Render style thumbnail")
         defer { timing.end(.tile) }
         if thumbnailID != photo.id {
             small = try PhotoRenderer.resized(photo.preview, limit: 168)
             thumbnailID = photo.id
+            tiles.removeAll()
         }
         guard let small else { throw EditError.render }
-        return try PhotoRenderer.render(small, recipe: recipe)
+        let result = try PhotoRenderer.render(small, recipe: recipe)
+        try Task.checkCancellation()
+        if tiles.count == 10 { tiles.removeFirst() }
+        tiles.append((recipe, result))
+        return result
     }
 
     func preview(_ photo: ReviewPhoto, recipe: EditRecipe) throws -> CGImage {
@@ -145,6 +156,15 @@ final class PhotoEditor {
         guard let trying, ready else { return }
         history.apply(trying.recipe)
         self.trying = nil
+    }
+
+    func trackDrag(_ began: Bool) {
+        if began { history.beginDrag() } else { history.endDrag() }
+    }
+
+    func preview(_ idea: EditSuggestion) {
+        trying = EditSuggestion(goal: idea.goal, recipe: history.current.selecting(idea),
+                                effect: idea.effect, evidence: idea.evidence, limitation: idea.limitation)
     }
 
     func choose(_ idea: EditSuggestion?) {

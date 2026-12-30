@@ -12,7 +12,3 @@ struct FramerApp: App {
         }
     }
 }
-
-extension Color {
-    static let signal = Color(red: 0.79, green: 0.98, blue: 0.48)
-}

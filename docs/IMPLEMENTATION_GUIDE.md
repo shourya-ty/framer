@@ -2,7 +2,7 @@
 
 Follow one tap through the capture path, then follow one frame through the coaching path. They share a camera but have different latency, quality and ownership requirements. The [README](../README.md) covers setup, commands and the device checklist.
 
-The sections below follow the development history. Start with [Stage 7.5](#stage-75--camera-performance-and-responsiveness) for the current camera lifecycle and timings, [Stage 7](#stage-7--everyday-camera) for orientation and workflows, [Stage 6.5](#stage-65--creative-intelligence-and-editing-refinement) for creative review and the matched evaluation, [Stage 6](#stage-6--intelligent-photo-review-and-editing) for review and export, [Stage 5](#stage-5--intelligent-capture) for camera settings or [Stage 4](#stage-4--guided-photography) for framing and the model experiment. Earlier sections describe the behavior of each historical build.
+The sections below follow the development history. Start with [Stage 8](#stage-8--camera-and-editing-interface) for the interface and interaction model, [Stage 7.5](#stage-75--camera-performance-and-responsiveness) for the current camera lifecycle and timings, [Stage 7](#stage-7--everyday-camera) for orientation and workflows, [Stage 6.5](#stage-65--creative-intelligence-and-editing-refinement) for creative review and the matched evaluation, [Stage 6](#stage-6--intelligent-photo-review-and-editing) for review and export, [Stage 5](#stage-5--intelligent-capture) for camera settings or [Stage 4](#stage-4--guided-photography) for framing and the model experiment. Earlier sections describe the behavior of each historical build.
 
 ## Stage 1 — Capture
 
@@ -743,4 +743,48 @@ The Mac decode probe alternated 2048 and 768 caps four times per input from in-m
 
 The 159 existing tests and 13 [performance regression tests](../FramerTests/CameraPerformanceTests.swift) passed on iPhone 18 Pro and iPhone 17e simulators. The new cases cover delayed and failed writes, retries, ordering, 20-shot backpressure, pressure handling, all eight EXIF transforms, progressive replacement, cancellation, mode changes, request reuse, sampling and timing history. Signed device Debug passed signature verification and unsigned device Release built successfully. Debug simulator fixtures exercised the timing screen, Guide and Review.
 
-Use the [physical benchmark](../README.md#stage-75-iphone-benchmark) and [Stage 7 checks](../README.md#stage-7-field-check) for real launch, low light, camera readiness, display timing, memory, heat, privacy indicator, sustained captures, PhotoKit and image quality. No physical-device target has been demonstrated.
+Use the [physical benchmark](../README.md#stage-75-iphone-benchmark) and [Stage 7 checks](../README.md#stage-7-field-check) for real launch, low light, camera readiness, display timing, memory, heat, privacy indicator, sustained captures, PhotoKit and image quality. The photographer subsequently reported substantially better performance on a physical iPhone in Release. Numeric timing targets remain unverified.
+
+## Stage 8 — Camera and editing interface
+
+### One viewfinder
+
+The original simulator screens showed the viewfinder changing height between Coach and Guide. The selected mode competed with the shutter, and the small test control made it difficult to judge the production layout. [CameraView](../Framer/Views/CameraView.swift) now keeps a single preview and the same space for controls in every mode. In landscape the shutter and mode names sit on the right. Buttons and swipes on the mode names change analysis policy. The preview retains its UIKit tap, hold and pinch recognizers. A change of ratio still goes through CameraGeometry and invalidates old observations before accepting a new frame. The controls avoid animating that geometry.
+
+Photo normally puts zoom and EV below the image. Coach and Guide reserve that space for one cue. Their compact presets use the existing hardware scale and the current factor between stops. Presets scroll if necessary. A pinned view with detail low in the frame can move these controls to the top. The initial reference determines the edge so registration noise cannot make controls jump. The flip button balances the recent thumbnail around the shutter.
+
+[FramerDesign](../Framer/Views/FramerDesign.swift) shares native type styles, 44-point targets, black surfaces, adaptive secondary text, a dark backing over photographs and the #C5F879 accent. An underline, selected traits, a checkmark or an explicit label accompanies important color changes. Short ease-out transitions respect Reduce Motion. The existing haptic preference covers mode and editing selections, neutral crossings, accepted capture and alignment. Compact shooting and editing controls scale to XXXL, with the review toolbar capped at XXL. Larger reading surfaces include scrollable settings, help and save options. VoiceOver offers center focus and a separate composition lock action when available.
+
+The introduction uses a separate `camera.introduction.v1` flag. Reading it adds no permission or modal prerequisite. Dismissal, opening help or taking a shot retires it. Camera, Composition, Guidance and General share the original `camera.preferences.v1` schema, including the combined light and focus switch. Reset leaves dismissal intact. Debug retains the performance screen and timing overlays.
+
+### Showing evidence
+
+[CoachMessage](../Framer/Views/DiscoveryView.swift) accepts the existing filtered assessment and contextual recommendation. A missed subject, uncertainty or a generic promising verdict without explanatory evidence stays quiet. A measured action takes priority, followed by strong confirmation or a concrete observation beyond placement alone. Level guidance still requires stable motion and corroborating horizontal edges. Tapping a cue holds its explanation still while the camera continues. Large provisional boxes shrink to a center marker. Holding shows candidates and a lock restores the tracked extent. Yellow feedback follows the tapped focus point independently.
+
+[GuideView](../Framer/Views/GuideView.swift) reads the existing phase, matched region and filtered direction. Search may invite another scan. A pinned photograph can be enlarged or skipped. Corners trace visible registration and a central arrow distinguishes pan from tilt. The zoom action still requires a tap. The two fresh matches, camera checks and advice gates are unchanged. Confirmation uses lime corners, a checked label and a shutter ring. The haptic re-arms when the session leaves its ready phase so repeated exposure settling alone cannot trigger it. No shutter path waits on these visual changes. Alignment can still fail around repeated textures, occlusion and lens changes.
+
+### Progressive editing and saving
+
+[PhotoReviewView](../Framer/Views/PhotoReviewView.swift) displays the first real preview before the editor prepares its larger source. The initial decode, delayed stop, thermal policy, Quick Capture queue and full-resolution export stay on the Stage 7.5 paths. Only the controls fade in. Review uses the same top actions across Looks, Adjust and Crop, with the workspace beside the photo in landscape. Holding or tapping Compare reveals the entire original with an explicit label. Returning to the edit or changing a recipe clears comparison. A temporary Preview needs Apply before export.
+
+[LooksPanel](../Framer/Views/LooksPanel.swift) pins Original or As framed beside the entire ordered list of applicable treatments. All looks groups corrective and creative options and shows each full thumbnail. Only a real recommendation gets a star. A utility task per visible tile shares the current shot’s 168-pixel source. A serial worker reuses up to ten small renders keyed by shot and recipe. Changing the shot or clearing caches drops them. The independent 1440-pixel renderer still checks cancellation, shot ID and recipe before publishing. Selection and temporary previews preserve absolute overrides including zero. An empty result leaves manual editing available.
+
+[AdjustmentRuler](../Framer/Views/AdjustmentRuler.swift) draws visible ticks around a fixed index. Dragging the scale left increases the value by the control’s existing step. Buttons and adjustable actions move a single step. A neutral marker and haptic indicate zero, or 100% for look strength. Double-tapping resets that control. Each drag brackets one history operation, including cancellation or disappearance. Each group remembers its selected control. The active name also opens a menu so the last control never depends on a clipped text strip. Crop places a thirds grid over the actual rendered image.
+
+SavePresentation combines original state, chosen frame and edits. An unedited full original has a direct save or retry. When a new copy is possible, the action sheet describes the SDR JPEG, loss of an unsaved source on copy-only save and separate assets for Both. Existing and saved sources offer only export. A pending original cannot be submitted again. A failed write or leaving with edits asks before discarding. A successful writer return advances the feedback counter, announces the outcome and briefly marks the recent thumbnail. The sequence check still protects a newer thumbnail from an older retry.
+
+### Verification and limits
+
+The pre-edit Stage 7.5 checkout passed 172 tests. Xcode 27.3 ran **185 tests with zero failures on each** of iPhone 18 Pro and iPhone 17e, iOS 27.2. Twelve [interface tests](../FramerTests/InterfaceTests.swift) cover gesture thresholds, preference compatibility, navigation, ruler behavior and accessibility values, preview cancellation, tile reuse, saving, discard protection and Coach evidence. An additional delayed-write test checks feedback through failure and retry. Signed generic device Debug passed signature verification. Unsigned generic device Release built for the existing iOS 17 target.
+
+The same ordered local inputs produced the following matches against Stage 7.5. Each JPEG was compared byte for byte.
+
+| Replay | Inputs | Result | Identical JPEGs |
+| --- | ---: | --- | ---: |
+| Guide, original aspect | 44 | Same decisions, sequences and endpoints, 19 ready | 44 |
+| Guide, portrait start | 44 | Same decisions, sequences and endpoints, 17 ready | 44 |
+| Creative review | 52 | Same primary decisions and ordered options | 52 sheets and 5 exports |
+
+Eight pre-edit simulator captures and their matching launches form four comparison sheets. Ten additional sheets cover the camera, Coach, Guide, settings, Looks, manual controls, saving, larger text, compact devices and all ratios in portrait and landscape. The local files stay in ignored `.build/stage8/{before,after,comparisons}`. Rendered checks led to fixes for overlapping expanded thumbnails, the full-frame comparison indicator, adjustment labels and clearance around Guide corners. The [Debug scenes](../README.md#static-images) supply simulated hardware and evidence for specific layouts. Simulated alignment runs on a copy of the session. The camera never receives a synthetic readiness event.
+
+These tests establish layout and deterministic behavior on the fixtures. A new physical Release run is still needed for camera and PhotoKit timing, one-handed use, VoiceOver, tactile feedback, live subject and lens changes, memory, heat and sustained responsiveness. Follow the [Stage 8 field check](../README.md#stage-8-field-check).

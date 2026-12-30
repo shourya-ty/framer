@@ -3,6 +3,8 @@ import SwiftUI
 struct CompositionOverlay: View {
     let model: CameraViewModel
 
+    @Environment(\.accessibilityReduceMotion) private var reduced
+
     private var rawBoxes: [CGRect] {
         guard let scene = model.scene,
               let converter = CoordinateConverter(upright: scene.imageSize,
@@ -27,36 +29,18 @@ struct CompositionOverlay: View {
             if model.coaching, let subject = model.tracker.current {
                 let locked = model.tracker.locked
                 let frame = subject.box.applying(CGAffineTransform(scaleX: size.width, y: size.height))
-                Corners()
-                    .stroke(locked ? Color.signal : .white.opacity(0.86), lineWidth: locked ? 2 : 1.4)
-                    .frame(width: frame.width, height: frame.height)
-                    .overlay {
-                        Circle().fill(locked ? Color.signal : .white).frame(width: 5, height: 5)
-                    }
-                    .shadow(color: .black.opacity(0.5), radius: 1)
+                let compact = !locked && !model.selecting && max(frame.width, frame.height) > 148
+                FrameMarks(color: locked ? .signal : .white.opacity(0.9),
+                           length: locked ? 13 : 9, weight: locked ? 2 : 1.3)
+                    .frame(width: compact ? 30 : frame.width, height: compact ? 30 : frame.height)
                     .position(x: frame.midX, y: frame.midY)
                     .opacity(model.tracker.misses == 0 ? 1 : 0.4)
-                    .animation(.linear(duration: 0.09), value: frame)
+                    .animation(reduced ? nil : .linear(duration: 0.09), value: frame)
                     .id(model.tracker.switches)
             }
             if model.diagnostics { DiagnosticsView(model: model).padding(8) }
         }
         .allowsHitTesting(false)
-    }
-}
-
-private struct Corners: Shape {
-    func path(in rect: CGRect) -> Path {
-        var path = Path()
-        let length = min(16, rect.width / 4, rect.height / 4)
-        for x in [rect.minX, rect.maxX] {
-            for y in [rect.minY, rect.maxY] {
-                path.move(to: CGPoint(x: x + (x == rect.minX ? length : -length), y: y))
-                path.addLine(to: CGPoint(x: x, y: y))
-                path.addLine(to: CGPoint(x: x, y: y + (y == rect.minY ? length : -length)))
-            }
-        }
-        return path
     }
 }
 
@@ -68,8 +52,10 @@ struct DiagnosticsView: View {
             if !model.testing {
                 let state = model.controls.device
                 Text(model.controls.lens)
+                #if DEBUG
                 Text(model.timing)
                 Text("Thermal \(ProcessInfo.processInfo.thermalState.rawValue) · \(model.geometry.degrees)°")
+                #endif
                 Text(String(format: "ISO %.0f · %.1f ms · %+.2f EV", state.iso, state.seconds * 1000, model.controls.bias))
                 if let kelvin = state.kelvin { Text(String(format: "WB %.0f K · lens %.2f", kelvin, state.lensPosition)) }
                 if let reason = model.captureAdvice.explanation { Text(reason) }
@@ -83,8 +69,10 @@ struct DiagnosticsView: View {
                             model.controls.scale.displayed(model.controls.zoom)))
             }
             if let scene = model.scene {
+                #if DEBUG
                 let speed = model.testing ? "still" : model.rate.map { String(format: "%.1f Hz", $0) } ?? "— Hz"
                 Text("\(speed)  ·  \(String(format: "%.0f ms", scene.latencyMS))")
+                #endif
                 Text("Faces \(scene.subjects.filter { $0.kind == .face }.count)  Regions \(scene.subjects.filter { $0.kind == .salient }.count)")
                 Text("Switches \(model.tracker.switches)  Misses \(model.tracker.misses)")
                 if model.compareBoxes { Text("Dashed = raw · corners = stable").foregroundStyle(.orange) }
@@ -104,14 +92,18 @@ struct DiagnosticsView: View {
                     Text(String(format: "Detail %.2f · quiet %.2f", m.fineDetail, m.quietArea))
                     Text(String(format: "Rhythm %.2f · edge %.2f", m.repetition, m.borderEnergy))
                     Text(String(format: "Balance %.2f · mirror %.2f", m.balance, m.symmetry))
+                    #if DEBUG
                     Text(String(format: "%.0f ms · %d crops · %d scores", result.elapsed * 1000, result.evaluated, result.requests))
                     Text(String(format: "%.1f ms features · %d windows", result.trace.featureMS, result.trace.windows))
+                    #endif
                     ForEach(Array(value.observations.prefix(3).enumerated()), id: \.offset) { _, feature in
                         Text(String(format: "%@ evidence %.2f fit %.2f", feature.technique.rawValue, feature.evidence, feature.fit))
                     }
                     if let checked = result.trace.shortlist.first { Text("Crop " + checked) }
                     if let rejected = result.trace.rejected.last { Text("Rejected " + rejected) }
+                    #if DEBUG
                     if !model.testing { Text(String(format: "Interval %.1fs", model.budget.interval)) }
+                    #endif
                 }
                 if !scene.failures.isEmpty { Text("Unavailable: " + scene.failures.joined(separator: ", ")) }
             } else {
@@ -136,7 +128,8 @@ struct ThirdsGrid: View {
                 path.move(to: CGPoint(x: 0, y: y))
                 path.addLine(to: CGPoint(x: size.width, y: y))
             }
-            context.stroke(path, with: .color(.white.opacity(0.52)), lineWidth: 0.7)
+            context.stroke(path, with: .color(.black.opacity(0.42)), lineWidth: 1.6)
+            context.stroke(path, with: .color(.white.opacity(0.68)), lineWidth: 0.75)
         }
     }
 }

@@ -11,36 +11,48 @@ struct CameraSettings: View {
         NavigationStack {
             Form {
                 Section {
-                    Picker("Start in", selection: $model.preferences.startingMode) {
+                    Picker("Default mode", selection: $model.preferences.startingMode) {
                         ForEach(CameraMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                     }
+                    Picker("Aspect ratio", selection: $model.preferences.aspect) {
+                        ForEach(PhotoAspect.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }
+                    Toggle("Mirror front camera", isOn: $model.preferences.mirror)
                     Picker("After capture", selection: $model.preferences.behavior) {
                         ForEach(CaptureBehavior.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                     }
-                    Picker("Frame", selection: $model.preferences.aspect) {
-                        ForEach(PhotoAspect.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                    }
-                } footer: {
+                } header: { Text("Camera") } footer: {
                     switch model.preferences.behavior {
-                    case .quick: Text("Saves the full original only. Open the last shot to export your chosen frame.")
-                    case .review: Text("Choose what to keep after each shot. The full original includes the area outside your frame.")
-                    case .saveAndReview: Text("Saves the full original and opens Review. Export a framed or edited copy separately.")
+                    case .quick: Text("Save the full original while you keep shooting. Export your frame from the thumbnail.")
+                    case .review: Text("Review each shot before saving. The original includes everything outside your chosen frame.")
+                    case .saveAndReview: Text("Save the full original and open Review. Edits are saved separately.")
                     }
                 }
-                Section {
+                Section("Composition") {
                     Toggle("Thirds grid", isOn: $model.preferences.grid)
-                    Toggle("Level indicator", isOn: $model.preferences.level)
+                    Toggle("Level", isOn: $model.preferences.level)
+                }
+                Section("Guidance") {
                     Toggle("Light and focus suggestions", isOn: $model.preferences.captureSuggestions)
                     Toggle("Haptic feedback", isOn: $model.preferences.haptics)
-                    Toggle("Mirror front camera", isOn: $model.preferences.mirror)
-                } footer: {
-                    Text("Mirroring applies to both preview and photo on supported front cameras.")
                 }
-                #if DEBUG
-                Section { NavigationLink("Performance") { PerformanceDiagnostics(model: model) } }
-                #endif
-                Section { Button("Reset Preferences", action: model.resetPreferences) }
+                Section("General") {
+                    NavigationLink("How to use Framer") { CameraHelp() }
+                    NavigationLink("Privacy") {
+                        List {
+                            Text("Camera analysis and editing run on this iPhone. Framer doesn’t save live frames or upload your photographs.")
+                            Text("Saving uses add-only access to Photos. The system picker shares only what you choose. Photos may download an original from iCloud.")
+                            Text("Keep Framer open until saves finish. Pending shots and the most recent saved preview stay in memory.")
+                            Text("A quick retake can keep the camera active for up to three seconds in Review. Leaving the app stops the camera.")
+                        }.navigationTitle("Privacy").navigationBarTitleDisplayMode(.inline)
+                    }
+                    #if DEBUG
+                    NavigationLink("Performance") { PerformanceDiagnostics(model: model) }
+                    #endif
+                    Button("Reset Preferences", action: model.resetPreferences)
+                }
             }
+            .tint(.signal)
             #if DEBUG && targetEnvironment(simulator)
             .navigationDestination(isPresented: $performance) { PerformanceDiagnostics(model: model) }
             #endif
@@ -48,6 +60,32 @@ struct CameraSettings: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("Done") { dismiss() } }
         }
+    }
+}
+
+struct CameraHelp: View {
+    var body: some View {
+        List {
+            Section("Shooting") {
+                ForEach(CameraMode.allCases, id: \.self) { mode in
+                    VStack(alignment: .leading, spacing: Studio.gap) {
+                        Text(mode.rawValue).font(.headline)
+                        Text(mode.instruction).foregroundStyle(Color.quiet)
+                    }
+                }
+            }
+            Section("Controls") {
+                Text("Tap a mode or swipe the mode names. Tap to focus, pinch to zoom or use ± to adjust brightness.")
+                Text("Hold a detected subject in Coach to track its framing. This leaves camera focus independent. Tap a tip to learn why.")
+                Text("In Guide, tap the reference to enlarge it or Skip to keep looking. Apply suggested zoom yourself. Shoot whenever you like.")
+            }
+            Section("Review") {
+                Text("Looks shows the options that suit this photo. A star marks a recommendation. Hold the photo or tap Compare to see the original.")
+                Text("In Adjust or Crop, drag the scale. Tap − or + for a fine change. Double-tap the scale to reset one value.")
+                Text("The original keeps the whole file. Framed and edited copies are SDR JPEGs. Use Save Both to keep the source and your edit.")
+            }
+        }
+        .navigationTitle("How to use Framer").navigationBarTitleDisplayMode(.inline)
     }
 }
 

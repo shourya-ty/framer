@@ -165,6 +165,8 @@ final class CameraViewModel: ObservableObject {
     private var importTask: Task<Void, Never>?
     private var importID: UUID?
     private(set) var shutterCount = 0
+    private(set) var completedSaves = 0
+    private(set) var saveNotice = ""
     private(set) var timing = ""
     private let binding: Task<Void, Never>
     private var previewObservation: NSKeyValueObservation?
@@ -709,6 +711,9 @@ final class CameraViewModel: ObservableObject {
                 testImage = try await camera.loadTestImage(url)
                 guide = GuideSession()
                 if mode == .photo { mode = .coach }
+                #if targetEnvironment(simulator)
+                if StudioFixture.name == "photo" { mode = .photo }
+                #endif
             } catch { message = error.localizedDescription }
             #if targetEnvironment(simulator)
             launchingSample = false
@@ -1012,6 +1017,12 @@ final class CameraViewModel: ObservableObject {
         let interval = CameraPerformance.Interval("Save photo")
         defer { interval.end(.save) }
         let result = try await library.save(shot, choice: choice)
+        switch choice {
+        case .original: saveNotice = "Original saved"
+        case .edited: saveNotice = "Copy saved"
+        case .both: saveNotice = "Both photos saved"
+        }
+        completedSaves += 1
         // Retrying an older automatic original must not rewind the thumbnail.
         if shot.sequence >= recentSequence || choice.recipe != nil {
             recent = result
@@ -1028,7 +1039,6 @@ final class CameraViewModel: ObservableObject {
             do {
                 try await persist(shot, choice: .original)
                 if file?.sequence == shot.sequence { originalState.complete(success: true) }
-                else if file == nil && recoveries.isEmpty { showHint("Original saved") }
             } catch {
                 let denied: Bool
                 if case CameraError.libraryDenied = error { denied = true } else { denied = false }
