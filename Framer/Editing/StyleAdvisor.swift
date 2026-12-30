@@ -244,6 +244,7 @@ enum StyleAdvisor {
                 ranked.append((merit, idea, grid))
             }
         }
+        var merits = [Goal: Double]()
         var options = correction.options
         var recommended = correction.suggestions
         for (merit, idea, grid) in ranked.sorted(by: { $0.0 > $1.0 }) {
@@ -257,6 +258,7 @@ enum StyleAdvisor {
             {
                 recommended = [idea]
             }
+            merits[idea.goal] = merit
             options.append(idea)
             grids.append(grid)
         }
@@ -279,6 +281,6 @@ enum StyleAdvisor {
         try Task.checkCancellation()
         return EditReport(
             original: a, suggestions: recommended, evaluated: candidates.count + correction.evaluated,
-            options: options, reviewNotes: notes, rejected: rejected)
+            options: options, reviewNotes: notes, rejected: rejected, merits: merits)
     }
 }

@@ -71,6 +71,7 @@ struct CapturedFile: Sendable {
     var submittedAt: Double?
     var deliveredAt: Double?
     var sequence = 0
+    var alignedChoice: (ticket: UUID, span: Double)?
 
     func review(initial: Bool = false) throws -> ReviewPhoto {
         try ReviewPhoto(data: data, before: before, intent: intent, geometry: geometry, initial: initial)

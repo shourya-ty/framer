@@ -52,6 +52,87 @@ final class CameraPerformanceTests: XCTestCase {
         throw CameraError.captureFailed
     }
 
+    func testLearningOnlyCommitsOnceAfterManualSaveRetry() async throws {
+        let library = ControlledLibrary()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let model = CameraViewModel(defaults: defaults, library: library, store: PreferenceStore(directory: directory))
+        let taste = model.personalization
+        taste.setEnabled(true)
+        let file = try shot()
+        await model.receive(file, behavior: .review, start: 0)
+        let editor = try XCTUnwrap(model.editor)
+        editor.history.adjust(.contrast, to: -10)
+        let choice = SaveChoice.both(editor.history.current)
+        model.save(choice)
+        try await library.resolve(false)
+        try await waitUntil { !model.busy }
+        XCTAssertTrue(taste.profile.axes.isEmpty)
+        model.message = nil
+        model.save(choice)
+        model.save(choice)
+        try await library.resolve(true)
+        try await waitUntil { !model.busy }
+        await taste.waitForUpdates()
+        XCTAssertEqual(taste.profile[TasteAxis.manual(.contrast)].mass, 1)
+        model.openRecent()
+        try await waitUntil { !model.importing }
+        let reopened = try XCTUnwrap(model.editor)
+        reopened.history.adjust(.warmth, to: 14)
+        model.save(.edited(reopened.history.current))
+        try await library.resolve(true)
+        try await waitUntil { !model.busy }
+        await taste.waitForUpdates()
+        XCTAssertEqual(taste.profile.axes.count, 1)
+    }
+
+    func testAutomaticSavesRetakesAndDelayedCompletionAfterResetAreSilent() async throws {
+        let library = ControlledLibrary()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let model = CameraViewModel(defaults: defaults, library: library, store: PreferenceStore(directory: directory))
+        let taste = model.personalization
+        taste.setEnabled(true)
+        var file = try shot()
+        file.alignedChoice = (try XCTUnwrap(taste.ticket), 1)
+        for behavior in [CaptureBehavior.quick, .saveAndReview] {
+            let task = Task { await model.receive(file, behavior: behavior, start: 0) }
+            try await library.resolve(true)
+            await task.value
+            if let editor = model.editor {
+                editor.history.adjust(.warmth, to: 18)
+                model.retake()
+            }
+            await taste.waitForUpdates()
+            XCTAssertTrue(taste.profile.axes.isEmpty)
+        }
+        await model.receive(file, behavior: .review, start: 0)
+        model.save(.original)
+        taste.reset()
+        taste.setEnabled(true)
+        try await library.resolve(true)
+        try await waitUntil { !model.busy }
+        await taste.waitForUpdates()
+        XCTAssertTrue(taste.profile.axes.isEmpty)
+        file.alignedChoice = (try XCTUnwrap(taste.ticket), -1)
+        await model.receive(file, behavior: .review, start: 0)
+        model.save(.original)
+        try await library.resolve(true)
+        try await waitUntil { !model.busy }
+        await taste.waitForUpdates()
+        XCTAssertEqual(taste.profile[TasteAxis.framing].mean, -1)
+    }
+
     func testSaveFeedbackWaitsForTheActualWriteIncludingRetry() async throws {
         let library = ControlledLibrary()
         let model = CameraViewModel(library: library)

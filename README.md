@@ -22,6 +22,17 @@ Open **… → Camera settings**. Choose **Default mode**, **After capture** and
 - The optional level uses motion while the viewfinder is open. The center line turns green near level and disappears when the phone is nearly flat or too tilted. It works in Photo with Vision off.
 - On iOS 17.2 or later, release a supported volume or Camera Control shutter button while the viewfinder is active. The timer and current save choice apply. On compatible devices with iOS 18 or later, Camera Control also offers system zoom. Screen controls remain available.
 
+### Optional personalization
+
+Open **… → Camera settings → Personalization** and turn on **Personalize Guide and Looks**. It starts off. **Learned preferences** shows consistent choices once you have saved enough different pictures. You can keep using the camera with an empty profile.
+
+- Guide can give a wider or closer frame a small advantage when two valid ideas are nearly tied. Learning requires a ready Guide shot with both framings available, followed by an explicit save in Review. A manual crop, a skipped idea or losing the target gives no framing vote.
+- Looks can move a treatment earlier in the strip. Original or As framed stays selected. Repeatedly saving a look at a similar reduced strength can reveal **Use 65%** or another value beside that look’s ruler. Tap to use it or keep adjusting yourself. The normal starting strength stays at 100%.
+- Framer learns from the edits in successfully saved copies. Save Both counts once. Previewing, resetting an edit, retaking, automatic saves and failed writes do not teach it. Live camera settings and Coach stay independent.
+- Turning the switch off stops learning and ranking. Turning it back on restores the profile. **Reset Preferences** pauses personalization along with restoring camera defaults. **Reset learned preferences → Erase and turn off** deletes the profile.
+
+The profile contains local numerical summaries and two time limits for bursts. It is excluded from backup. No photos, location, faces, library identifiers or individual choices are stored in the profile. See [how confidence and ranking work](docs/IMPLEMENTATION_GUIDE.md#stage-9--personalized-photography-intelligence).
+
 ### Precision zoom
 
 Tap a preset for a smooth move to that value. To frame more precisely, hold any preset briefly or start dragging across the row. The curved ruler opens at your current zoom. Slide left to zoom in and right to zoom out. Stop anywhere in the supported range. Tap outside to close it immediately or lift and wait about 1.35 seconds. Closing keeps your framing. Pinch and Camera Control still work.
@@ -145,6 +156,7 @@ Tools/analyze --portrait-guide "/path/to/room.jpg"
 Tools/analyze --capture "/path/to/test.jpg"
 Tools/analyze --capture-pair "/path/to/automatic.heic" "/path/to/adjusted.heic"
 Tools/analyze --edits "/path/to/portrait.heic" "/path/to/street.jpg"
+Tools/analyze --personalize "/path/to/portrait.heic" "/path/to/street.jpg"
 Tools/analyze --pairs "/path/to/street.jpg" "/path/to/portrait.heic"
 Tools/analyze --compare "/path/to/room.jpg" "/path/to/facade.jpg"
 ```
@@ -152,6 +164,8 @@ Tools/analyze --compare "/path/to/room.jpg" "/path/to/facade.jpg"
 **--guide** writes numbered sheets under `.build/comparisons/<run>/` for the local samples you supply. Read left to right as the unguided image, the idea and the simulated result. A single image means Guide kept searching. **--portrait-guide** begins each trial with a centered 3:4 view and runs Vision again. Inspect the edges and choose which photograph you prefer before opening the log. The log includes directions, tracking failures, overlap and timings. These replays cannot establish usability on a phone.
 
 **--capture** prints original metadata and an isolated assessment with assumed automatic settings. **--capture-pair** also writes a side-by-side `pair.jpg` for two files you supply, automatic on the left. Use the full originals to judge fine detail. These commands never change the originals or simulate camera processing.
+
+**--personalize** compares neutral, sparse, conflicting and two consistent synthetic profiles on identical candidate sets. It writes private comparison sheets under `.build/comparisons/` and prints counts and timing. Use the same files in the same order with `--baseline-cost` and `--profile-cost` for runs without sheets. These commands have no access to your iPhone profile.
 
 **--edits** uses explicit local files and available file exposure bias. It has no live Guide history. Read the numbered sheet as original, primary recommendation and decoded full-size export. A single picture means keep the original. Inspect `N-1.jpg` at full size when present. The log lists optional styles and rejected renders.
 
@@ -174,7 +188,7 @@ xcodebuild -project Framer.xcodeproj -scheme Framer -configuration Release \
   -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build
 ```
 
-Stage 8.5 passed all 199 tests on each of the iPhone 18 Pro and iPhone 17e simulators. See [zoom, app icon and verification](docs/IMPLEMENTATION_GUIDE.md#stage-85--precision-zoom-and-product-identity) for the scope of the tests and visual checks. See [Stage 7.5 measurements and limitations](docs/IMPLEMENTATION_GUIDE.md#stage-75--camera-performance-and-responsiveness) for matched simulator and Mac results.
+Stage 9 passed all 218 tests on each of the iPhone 18 Pro and iPhone 17e simulators. See the [personalization evaluation](docs/IMPLEMENTATION_GUIDE.md#stage-9--personalized-photography-intelligence). See [zoom, app icon and verification](docs/IMPLEMENTATION_GUIDE.md#stage-85--precision-zoom-and-product-identity) for the scope of the tests and visual checks. See [Stage 7.5 measurements and limitations](docs/IMPLEMENTATION_GUIDE.md#stage-75--camera-performance-and-responsiveness) for matched simulator and Mac results.
 
 ## App icon
 
@@ -183,6 +197,14 @@ Edit [Framer.svg](Framer/Assets.xcassets/FramerMark.imageset/Framer.svg) for the
 ## Manual iPhone checklist
 
 Record the device model, OS, lighting, active lens and any differences between the preview and full saved photo. Use subjects you have permission to photograph.
+
+### Stage 9 field check
+
+1. Start in Release with Personalization off and **After capture → Review**. Write down the Looks order and star for several test photographs. Enable personalization and check for a neutral summary. Take a few Quick Capture shots, try Save and Review, cancel a preview and retake. Check that these do not establish a preference.
+2. Across two or more sessions, use at least seven **different** photographs with several available Looks. Leave at least 90 seconds between successful saves. Pick the same look when it fits, deliberately set about 65% and save an edited copy. Include Save Both and one denial followed by a retry. Reopen the app and check the summary, optional strength and undo. Original should still be selected at the start of each review.
+3. Try consistent manual warmth or contrast adjustments of at least four points on separate photos without a look. Repeat in the opposite direction over several sessions. Check that earlier conclusions weaken. Reopen the original test set with personalization on and off. Record unchanged and questionable choices as well as useful changes.
+4. With Review selected, try Guide in scenes with room for a closer and wider shot. Follow the cue, wait for readiness and explicitly save. Repeat across scenes and sessions. Compare a skip, an early shutter, a manually cropped copy and a lens change. A framing summary can take longer because many scenes have only one valid choice. Confirm that the reference holds and that readiness requires fresh alignment.
+5. Pause, relaunch, re-enable and check that the summary returns. **Reset learned preferences** permanently erases it. Confirm that re-enabling after reset is neutral. Repeat the [zoom checks](#stage-85-field-check) and [camera benchmark](#stage-75-iphone-benchmark) with the switch on and off. Check first preview, shutter, delivery, retake, temperature and memory on the same phone.
 
 ### Stage 8.5 field check
 

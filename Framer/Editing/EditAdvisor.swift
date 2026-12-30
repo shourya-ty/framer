@@ -74,12 +74,13 @@ struct EditSuggestion: Sendable, Identifiable {
 
 struct EditReport: Sendable {
     let original: EditEvidence
-    let suggestions: [EditSuggestion]
+    var suggestions: [EditSuggestion]
     let evaluated: Int
     var options: [EditSuggestion] = []
     var reviewNotes: [String] = []
     var rejected: [EditSuggestion] = []
     var tonalAlternative: EditSuggestion?
+    var merits: [EditSuggestion.Goal: Double] = [:]
     var recommendation: EditSuggestion? { suggestions.first }
     var keep: String { original.photo.verdict == .strong ? "Looks great as captured." : "Keep the original." }
 }

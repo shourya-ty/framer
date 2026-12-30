@@ -8,7 +8,10 @@ struct CameraSettings: View {
     @State private var performance = ProcessInfo.processInfo.arguments.contains("-FramerPerformance")
     #endif
 
+    @State private var confirmingReset = false
+
     var body: some View {
+        let taste = model.personalization
         NavigationStack {
             Form {
                 Section {
@@ -36,6 +39,32 @@ struct CameraSettings: View {
                 Section("Guidance") {
                     Toggle("Light and focus suggestions", isOn: $model.preferences.captureSuggestions)
                     Toggle("Haptic feedback", isOn: $model.preferences.haptics)
+                }
+                Section {
+                    Toggle("Personalize Guide and Looks", isOn: Binding(
+                        get: { taste.enabled }, set: taste.setEnabled))
+                    if taste.enabled {
+                        NavigationLink("Learned preferences") {
+                            List {
+                                let lines = taste.profile.summary
+                                if lines.isEmpty {
+                                    Text("As you save more photos, consistent choices will appear here.")
+                                } else {
+                                    ForEach(lines, id: \.self) { Text($0) }
+                                }
+                            }
+                            .navigationTitle("Learned preferences")
+                            .navigationBarTitleDisplayMode(.inline)
+                        }
+                    }
+                    Button("Reset learned preferences", role: .destructive) { confirmingReset = true }
+                        .confirmationDialog("Erase learned preferences and turn off personalization?",
+                                            isPresented: $confirmingReset, titleVisibility: .visible) {
+                            Button("Erase and turn off", role: .destructive) { taste.reset() }
+                        }
+                    if let error = taste.error { Text(error).foregroundStyle(.secondary) }
+                } header: { Text("Personalization") } footer: {
+                    Text("Learn from Guide frames and edits you choose to save. Only summaries stay on this iPhone. Turning this off pauses learning and keeps your preferences.")
                 }
                 Section("General") {
                     NavigationLink("How to use Framer") { CameraHelp() }

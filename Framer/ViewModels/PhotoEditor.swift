@@ -110,7 +110,26 @@ final class PhotoEditor {
     private static let sourceDecoder = ReviewWorker()
     private static let assessor = ReviewWorker()
     private let renderer = ReviewWorker()
-    private(set) var report: EditReport?
+    private var baseline: EditReport?
+    private var ranked: EditReport?
+    private let taste: Personalization?
+    let ticket: UUID?
+    private var activeProfile: PhotographyProfile? {
+        guard let ticket, ticket == taste?.ticket else { return nil }
+        return taste?.profile
+    }
+    var report: EditReport? { activeProfile == nil ? baseline : ranked ?? baseline }
+
+    func suggestedAmount(_ goal: EditSuggestion.Goal) -> Double? {
+        activeProfile?[TasteAxis.amount(goal)].strength
+    }
+
+    func learningSignal(recipe: EditRecipe?, span: Double?) -> PreferenceSignal {
+        let committed = trying == nil && history.current == recipe ? recipe : nil
+        let keptFrame = recipe == nil || recipe?.crop == .frame
+        return PreferenceSignal(span: keptFrame ? span : nil, recipe: committed,
+                                offered: report?.options.map(\.goal) ?? [], starred: report?.recommendation?.goal)
+    }
     private(set) var analysisFailed = false
     private(set) var rendered: CGImage?
     private(set) var previewMS: Double?
@@ -120,7 +139,9 @@ final class PhotoEditor {
     var trying: EditSuggestion?
     let thumbnails = ReviewWorker()
 
-    init(photo: ReviewPhoto) {
+    init(photo: ReviewPhoto, taste: Personalization? = nil) {
+        self.taste = taste
+        ticket = taste?.ticket
         self.photo = photo
         preparing = photo.needsUpgrade
     }
@@ -179,7 +200,8 @@ final class PhotoEditor {
         do {
             let result = try await Self.assessor.analyze(photo)
             try Task.checkCancellation()
-            report = result
+            baseline = result
+            ranked = activeProfile?.looks(result)
         } catch {
             if !Task.isCancelled { analysisFailed = true }
         }

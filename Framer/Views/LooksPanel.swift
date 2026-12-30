@@ -42,6 +42,15 @@ struct LooksPanel: View {
                         .font(Studio.value).foregroundStyle(Color.signal)
                         .frame(width: 63).lineLimit(1).minimumScaleFactor(0.72)
                         .accessibilityHidden(true)
+                    if let suggestion = editor.suggestedAmount(style) {
+                        Button("Use " + suggestion.formatted(.percent)) {
+                            editor.history.intensity(suggestion)
+                        }
+                        .font(Studio.caption).foregroundStyle(Color.signal)
+                        .lineLimit(1).minimumScaleFactor(0.7)
+                        .disabled(abs(suggestion - amount) <= 0.005)
+                        .accessibilityHint("Use your usual intensity for this look")
+                    }
                     AdjustmentRuler(title: "Look intensity", scale: RulerScale(range: 0...100, step: 1, neutral: 100),
                                     value: amount * 100, display: amount.formatted(.percent), haptics: haptics,
                                     edit: { editor.history.intensity($0 / 100) }, history: editor.trackDrag)

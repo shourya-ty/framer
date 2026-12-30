@@ -55,6 +55,14 @@ struct EditRecipe: Equatable, Sendable {
     var isOriginal: Bool { EditControl.allCases.allSatisfy { self[$0] == 0 } }
     var hasOverrides: Bool { !values.isEmpty }
 
+    var hasVisibleTreatment: Bool {
+        amount >= 0.15 && treatment.contains { values[$0.key] == nil && $0.value != 0 }
+    }
+
+    func manualDelta(_ control: EditControl) -> Double? {
+        values[control].map { $0 - treatment[control, default: 0] * amount }
+    }
+
     // A manually touched control is absolute, including an explicit zero.
     // The other controls follow the selected style at its current strength.
     func selecting(_ idea: EditSuggestion?) -> Self {

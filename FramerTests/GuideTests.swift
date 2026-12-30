@@ -13,6 +13,27 @@ final class GuideTests: XCTestCase {
             assessment: PhotoAssessment(metrics: proposal.metrics, subjects: [], learned: nil), gain: 0)
     }
 
+    func testProfileOnlyReordersNearTiesAndCannotReplacePin() throws {
+        var profile = PhotographyProfile()
+        for i in 0..<10 { profile.learn(PreferenceSignal(span: -1), now: Double(i * 100)) }
+        func option(_ rect: CGRect, _ gain: Double) throws -> Opportunity {
+            let item = try idea(rect)
+            return Opportunity(proposal: item.proposal, preview: item.preview, assessment: item.assessment, gain: gain)
+        }
+        let wide = try option(.frame, 0.84)
+        let close = try option(CGRect(x: 0.18, y: 0.18, width: 0.64, height: 0.64), 0.83)
+        let baseline = [wide, close]
+        XCTAssertEqual(PhotographyProfile().guide(baseline).first?.id, wide.id)
+        XCTAssertEqual(profile.guide(baseline).first?.id, close.id)
+        XCTAssertEqual(profile.guide([try option(.frame, 0.90), close]).last?.id, close.id)
+        XCTAssertTrue(profile.guide([]).isEmpty)
+        var session = GuideSession()
+        session.pin(wide, zoom: 1)
+        session.consider(profile.guide(baseline), zoom: 1, still: true)
+        XCTAssertEqual(session.target?.item.id, wide.id)
+        XCTAssertEqual(session.phase, .found)
+    }
+
     func testChoicePersistsThroughLossAndOnlyExplicitSkipMovesOn() throws {
         let first = try idea()
         let next = try idea(CGRect(x: 0.40, y: 0.25, width: 0.55, height: 0.55))

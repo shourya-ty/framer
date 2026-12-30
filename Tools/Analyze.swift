@@ -6,6 +6,10 @@ import CoreText
 enum Analyze {
     static func main() throws {
         let arguments = CommandLine.arguments.dropFirst()
+        if let mode = arguments.first, ["--personalize", "--profile-cost", "--baseline-cost"].contains(mode) {
+            try study(arguments.dropFirst().map { URL(fileURLWithPath: $0) }, mode: mode)
+            return
+        }
         if arguments.first == "--compare-edits", let log = arguments.dropFirst().first {
             let lines = try String(contentsOfFile: log, encoding: .utf8).components(separatedBy: .newlines)
             guard let first = lines.first, first.hasPrefix("Comparison sheets in ") else {
@@ -280,6 +284,10 @@ extension Analyze {
             let image = try PhotoRenderer.render(source, recipe: idea.recipe)
             cells.append((image, "\(role) · \(idea.goal.rawValue)", idea.recipe.description + "\n" + note))
         }
+        try drawSheet(cells, to: directory.appendingPathComponent("\(index)-review.jpg"))
+    }
+
+    static func drawSheet(_ cells: [(CGImage, String, String)], to url: URL) throws {
         let width = 3 * 420, height = ((cells.count + 2) / 3) * 480
         guard let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
             bytesPerRow: width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
@@ -302,7 +310,7 @@ extension Analyze {
             text(cell.2, CGRect(x: x + 12, y: y + 4, width: 396, height: 91), title: false)
         }
         guard let image = ctx.makeImage(), let out = CGImageDestinationCreateWithURL(
-            directory.appendingPathComponent("\(index)-review.jpg") as CFURL, "public.jpeg" as CFString, 1, nil)
+            url as CFURL, "public.jpeg" as CFString, 1, nil)
         else { throw EditError.encode }
         CGImageDestinationAddImage(out, image, [kCGImageDestinationLossyCompressionQuality: 0.94] as CFDictionary)
         guard CGImageDestinationFinalize(out) else { throw EditError.encode }

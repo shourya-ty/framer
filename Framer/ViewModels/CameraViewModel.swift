@@ -5,6 +5,9 @@ import PhotosUI
 @MainActor
 @Observable
 final class CameraViewModel: ObservableObject {
+    let personalization: Personalization
+    private var promotedFor: UUID?
+    private var pinnedChoice: (id: UUID, ticket: UUID, span: Double)?
     let preview: AVCaptureVideoPreviewLayer
     private let camera: CameraService
     private(set) var status: CameraStatus = .stopped {
@@ -90,6 +93,7 @@ final class CameraViewModel: ObservableObject {
     var explaining = false
 
     func resetPreferences() {
+        personalization.setEnabled(false)
         preferences = CameraPreferences.reset(in: defaults)
         mode = preferences.startingMode
     }
@@ -233,7 +237,9 @@ final class CameraViewModel: ObservableObject {
     private let launchingSample = false
     #endif
 
-    init(defaults: UserDefaults = .standard, library: any PhotoWriting = PhotoLibraryWriter()) {
+    init(defaults: UserDefaults = .standard, library: any PhotoWriting = PhotoLibraryWriter(),
+         store: PreferenceStore = PreferenceStore()) {
+        personalization = Personalization(defaults: defaults, store: store)
         self.library = library
         self.defaults = defaults
         let values = CameraPreferences.read(from: defaults)
@@ -658,7 +664,21 @@ final class CameraViewModel: ObservableObject {
             case .discovery(let result):
                 discovery = result
                 if mode == .guide {
-                    guide.consider(result.choices, zoom: zoom, still: testing)
+                    let baseline = result.choices
+                    let ticket = personalization.ticket
+                    let ranked = promotedFor == ticket || testing ? baseline : personalization.profile.guide(baseline)
+                    guide.consider(ranked, zoom: zoom, still: testing)
+                    if let pinned = self.target {
+                        // Alternate with an untouched baseline discovery after a promotion.
+                        let promoted = ranked.first?.id != baseline.first?.id && pinned.item.id == ranked.first?.id
+                        promotedFor = promoted ? ticket : nil
+                        pinnedChoice = nil
+                        if !testing, !promoted, let ticket,
+                           let span = PhotographyProfile.span(pinned.item),
+                           baseline.contains(where: { PhotographyProfile.span($0) == -span }) {
+                            pinnedChoice = (pinned.item.id, ticket, span)
+                        }
+                    }
                     if self.target != nil { camera.settings.withLock { $0.nextAssessment = 0 } }
                 } else if testing {
                     verdict = result.original
@@ -995,6 +1015,10 @@ final class CameraViewModel: ObservableObject {
         guard canShoot else { return }
         let start = CameraPerformance.now
         let intent = PhotoIntent(guided: target != nil, idea: target?.item.idea)
+        var alignmentChoice: (UUID, Double)?
+        if let pinnedChoice, pinnedChoice.id == target?.item.id, pinnedChoice.ticket == personalization.ticket, ready {
+            alignmentChoice = (pinnedChoice.ticket, pinnedChoice.span)
+        }
         let frame = geometry, behavior = preferences.behavior, flash = flash
         let zoom = zoomRequests.captureFactor
         let wasZooming = zooming
@@ -1014,6 +1038,7 @@ final class CameraViewModel: ObservableObject {
                 var captured = try await camera.capture(flash: flash, geometry: frame, zoom: zoom, accepted: start)
                 if wasZooming, let before = captured.before, status == .running { controls.zoom = before.zoom }
                 captured.intent = intent
+                captured.alignedChoice = alignmentChoice
                 captured.geometry = frame
                 captureInFlight = false
                 await receive(captured, behavior: behavior, start: start)
@@ -1041,6 +1066,7 @@ final class CameraViewModel: ObservableObject {
         guide = GuideSession()
         dismissedSettings = false
         if behavior.automatic {
+            shot.alignedChoice = nil
             pending.append(shot)
             updateLoad()
         }
@@ -1066,7 +1092,7 @@ final class CameraViewModel: ObservableObject {
         do {
             let decoded = try await decoder.decode(captured)
             guard file?.sequence == captured.sequence else { return }
-            editor = PhotoEditor(photo: decoded)
+            editor = PhotoEditor(photo: decoded, taste: personalization)
             timing += " · " + elapsed("Review", since: start)
         } catch {
             if message == nil { message = "Preview unavailable. You can still keep the full original." }
@@ -1135,10 +1161,20 @@ final class CameraViewModel: ObservableObject {
     func save(_ choice: SaveChoice) {
         guard let file, !busy, originalState != .saving, pending.isEmpty else { return }
         if choice.includesOriginal && !originalState.begin() { return }
+        let review = editor
+        let ticket = review?.ticket
+        var signal: PreferenceSignal?
+        if let ticket, ticket == personalization.ticket {
+            let span = file.alignedChoice.flatMap { $0.ticket == ticket ? $0.span : nil }
+            signal = review?.learningSignal(recipe: choice.recipe, span: span)
+        }
         busy = true
         Task {
             do {
                 try await persist(file, choice: choice)
+                if let signal, review === editor, let recent {
+                    personalization.accept(signal, ticket: ticket, source: file.data, output: recent.file.data)
+                }
                 if choice.includesOriginal { originalState.complete(success: true) }
                 busy = false
                 closeReview()
@@ -1206,7 +1242,7 @@ final class CameraViewModel: ObservableObject {
                 timing = "Existing photo"
                 originalState = .existing
                 file = incoming
-                editor = PhotoEditor(photo: decoded)
+                editor = PhotoEditor(photo: decoded, taste: personalization)
                 update(active: active)
             } catch {
                 guard importID == id, !Task.isCancelled, !(error is CancellationError) else { return }

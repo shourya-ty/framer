@@ -15,5 +15,5 @@ if [ "${1:-}" = "--compare" ]; then
 fi
 xcrun swiftc -swift-version 6 -D DEBUG -module-cache-path "$root/.build/mac-cache" \
   "$root"/Framer/Models/*.swift "$root"/Framer/Composition/*.swift \
-  "$root"/Framer/Vision/*.swift "$root"/Framer/Editing/*.swift "$root"/Tools/Analyze.swift -o "$root/.build/analyze"
+  "$root"/Framer/Vision/*.swift "$root"/Framer/Editing/*.swift "$root"/Framer/Personalization/*.swift "$root"/Tools/Analyze.swift "$root"/Tools/PersonalizationStudy.swift -o "$root/.build/analyze"
 exec "$root/.build/analyze" "$@"
